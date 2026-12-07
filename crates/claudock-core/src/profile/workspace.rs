@@ -2129,7 +2129,26 @@ fn rename_exclusive(parent_fd: RawFd, from: &CString, to: &CString) -> Result<()
                 .unwrap_or(libc::EIO))
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        if unsafe {
+            libc::renameat2(
+                parent_fd,
+                from.as_ptr(),
+                parent_fd,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } == 0
+        {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO))
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         if unsafe { libc::linkat(parent_fd, from.as_ptr(), parent_fd, to.as_ptr(), 0) } != 0 {
             return Err(std::io::Error::last_os_error()

@@ -1,5 +1,5 @@
+import ClaudockCore
 import SwiftUI
-import UsageCore
 
 /// Records a Console profile's remaining credit, as `claudock profile set-credit` does.
 struct CreditView: View {

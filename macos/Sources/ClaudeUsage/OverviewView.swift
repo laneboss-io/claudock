@@ -1,6 +1,6 @@
-import SwiftUI
 import Charts
-import UsageCore
+import ClaudockCore
+import SwiftUI
 
 func tokenLabel(_ number: Int64) -> String {
     let value = Double(number)

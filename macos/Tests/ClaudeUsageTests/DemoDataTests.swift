@@ -1,5 +1,6 @@
+import ClaudockCore
 import XCTest
-@testable import UsageCore
+@testable import ClaudeUsage
 
 final class DemoDataTests: XCTestCase {
     func testDefaultPreviewKeepsItsFourDocumentedProfiles() {

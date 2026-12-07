@@ -1,5 +1,5 @@
+import ClaudockCore
 import XCTest
-import UsageCore
 @testable import ClaudeUsage
 
 final class MonitorStoreTests: XCTestCase {

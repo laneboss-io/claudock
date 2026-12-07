@@ -985,6 +985,304 @@ impl MintToken {
                     || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
             })
     }
+
+    pub fn parse_response(
+        data: &[u8],
+        now: DateTime<Utc>,
+        expected: &MintAccountIdentity,
+    ) -> Result<Self, MintTokenError> {
+        if data.len() > 131_072 {
+            return Err(MintTokenError::InvalidResponse);
+        }
+        let root: Value =
+            serde_json::from_slice(data).map_err(|_| MintTokenError::InvalidResponse)?;
+        let obj = root.as_object().ok_or(MintTokenError::InvalidResponse)?;
+        let access = obj
+            .get("access_token")
+            .and_then(Value::as_str)
+            .filter(|s| valid_token(s))
+            .ok_or(MintTokenError::InvalidResponse)?;
+        let expiry_secs = match obj.get("expires_in") {
+            Some(Value::Number(n)) => n
+                .as_f64()
+                .filter(|v| v.is_finite() && *v > 0.0 && *v <= 315_360_000.0)
+                .ok_or(MintTokenError::InvalidResponse)?,
+            _ => return Err(MintTokenError::InvalidResponse),
+        };
+        let scope = obj
+            .get("scope")
+            .and_then(Value::as_str)
+            .ok_or(MintTokenError::InvalidResponse)?;
+        let scopes: std::collections::HashSet<&str> = scope.split_whitespace().collect();
+        if scopes.len() != 1 || !scopes.contains("user:inference") {
+            return Err(MintTokenError::InvalidResponse);
+        }
+        if let Some(kind) = obj.get("token_type")
+            && !kind
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("bearer"))
+        {
+            return Err(MintTokenError::InvalidResponse);
+        }
+        let account_id = obj
+            .get("account")
+            .and_then(Value::as_object)
+            .and_then(|a| a.get("uuid"))
+            .and_then(Value::as_str)
+            .ok_or(MintTokenError::IdentityUnavailable)?;
+        let org_id = obj
+            .get("organization")
+            .and_then(Value::as_object)
+            .and_then(|o| o.get("uuid"))
+            .and_then(Value::as_str)
+            .ok_or(MintTokenError::IdentityUnavailable)?;
+        let identity = MintAccountIdentity::new(account_id, org_id)?;
+        if identity != *expected {
+            return Err(MintTokenError::AccountMismatch);
+        }
+        let whole_secs = expiry_secs.trunc() as i64;
+        let sub_nanos = ((expiry_secs - whole_secs as f64) * 1e9).round() as i64;
+        let expires_at =
+            now + chrono::Duration::seconds(whole_secs) + chrono::Duration::nanoseconds(sub_nanos);
+        Ok(Self::new(
+            access.to_owned(),
+            Some(expires_at),
+            Some(identity),
+            MintTokenProvenance::Browser,
+        ))
+    }
+}
+
+/// Separate browser PKCE authorization flow for a 1-year `user:inference` token.
+/// Never rotates or overwrites usage OAuth credentials.
+#[derive(Clone)]
+pub struct MintTokenFlow {
+    profile: Profile,
+    expected_identity: MintAccountIdentity,
+    verifier: String,
+    state: String,
+}
+
+impl fmt::Debug for MintTokenFlow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MintTokenFlow")
+            .field("profile", &self.profile.command)
+            .field("expected_identity", &self.expected_identity)
+            .field("verifier", &"<redacted>")
+            .field("state", &"<redacted>")
+            .finish()
+    }
+}
+
+impl MintTokenFlow {
+    pub const CLIENT_ID: &'static str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+    pub const REDIRECT_URI: &'static str = "https://platform.claude.com/oauth/code/callback";
+    pub const AUTHORIZE_URL: &'static str = "https://claude.com/cai/oauth/authorize";
+    pub const TOKEN_LIFETIME_SECS: u64 = 31_536_000;
+
+    pub fn start(profile: Profile, home: impl AsRef<Path>) -> Result<Self, MintTokenError> {
+        MintTokenStore::validate_profile(&profile)?;
+        let expected_identity = MintAccountIdentity::cached(&profile, home)?;
+        let verifier = random_base64url(32)?;
+        let state = random_base64url(32)?;
+        Ok(Self {
+            profile,
+            expected_identity,
+            verifier,
+            state,
+        })
+    }
+
+    pub fn from_parts(
+        profile: Profile,
+        expected_identity: MintAccountIdentity,
+        verifier: String,
+        state: String,
+    ) -> Self {
+        Self {
+            profile,
+            expected_identity,
+            verifier,
+            state,
+        }
+    }
+
+    pub fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
+    pub fn state(&self) -> &str {
+        &self.state
+    }
+
+    pub fn verifier(&self) -> &str {
+        &self.verifier
+    }
+
+    pub fn authorization_url(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(self.verifier.as_bytes());
+        let challenge = base64url_encode(&digest);
+        let url = reqwest::Url::parse_with_params(
+            Self::AUTHORIZE_URL,
+            &[
+                ("code", "true"),
+                ("client_id", Self::CLIENT_ID),
+                ("response_type", "code"),
+                ("redirect_uri", Self::REDIRECT_URI),
+                ("scope", "user:inference"),
+                ("code_challenge", challenge.as_str()),
+                ("code_challenge_method", "S256"),
+                ("state", self.state.as_str()),
+            ],
+        )
+        .expect("static authorization URL is valid");
+        url.into()
+    }
+
+    pub fn token_endpoint() -> Result<String, MintTokenError> {
+        #[cfg(feature = "test-endpoints")]
+        {
+            let value = env::var("CLAUDOCK_TEST_MINT_TOKEN_ENDPOINT")
+                .unwrap_or_else(|_| "http://127.0.0.1:9/v1/oauth/token".to_owned());
+            let url = reqwest::Url::parse(&value).map_err(|_| MintTokenError::Network)?;
+            if url.scheme() != "http" || url.host_str() != Some("127.0.0.1") {
+                return Err(MintTokenError::Network);
+            }
+            Ok(value)
+        }
+        #[cfg(not(feature = "test-endpoints"))]
+        {
+            Ok("https://platform.claude.com/v1/oauth/token".to_owned())
+        }
+    }
+
+    pub fn build_exchange_payload(&self, pasted_code: &str) -> Result<Value, MintTokenError> {
+        let trimmed = pasted_code.trim();
+        let parts: Vec<&str> = trimmed.split('#').collect();
+        if parts.len() != 2
+            || parts[0].is_empty()
+            || parts[0].len() > 4096
+            || !parts[0].bytes().all(|b| (0x21..=0x7E).contains(&b))
+        {
+            return Err(MintTokenError::InvalidCode);
+        }
+        if parts[1] != self.state {
+            return Err(MintTokenError::StateMismatch);
+        }
+        Ok(serde_json::json!({
+            "grant_type": "authorization_code",
+            "code": parts[0],
+            "redirect_uri": Self::REDIRECT_URI,
+            "client_id": Self::CLIENT_ID,
+            "code_verifier": self.verifier,
+            "state": self.state,
+            "expires_in": Self::TOKEN_LIFETIME_SECS,
+        }))
+    }
+
+    pub fn finish(
+        &self,
+        pasted_code: &str,
+        home: impl AsRef<Path>,
+    ) -> Result<MintToken, MintTokenError> {
+        let home = home.as_ref();
+        self.finish_with(
+            pasted_code,
+            |p| MintAccountIdentity::cached(p, home),
+            Self::exchange,
+            |token, p| MintTokenStore::save(token, p, home),
+            Utc::now(),
+        )
+    }
+
+    pub fn finish_with<I, T, S>(
+        &self,
+        pasted_code: &str,
+        mut current_identity: I,
+        transport: T,
+        save: S,
+        now: DateTime<Utc>,
+    ) -> Result<MintToken, MintTokenError>
+    where
+        I: FnMut(&Profile) -> Result<MintAccountIdentity, MintTokenError>,
+        T: FnOnce(&Value) -> Result<(Vec<u8>, u16), MintTokenError>,
+        S: FnOnce(&MintToken, &Profile) -> Result<(), MintTokenError>,
+    {
+        MintTokenStore::validate_profile(&self.profile)?;
+        if current_identity(&self.profile)? != self.expected_identity {
+            return Err(MintTokenError::AccountChanged);
+        }
+        let payload = self.build_exchange_payload(pasted_code)?;
+        let (data, status) = transport(&payload)?;
+        if status != 200 {
+            return Err(MintTokenError::ExchangeFailed);
+        }
+        let token = MintToken::parse_response(&data, now, &self.expected_identity)?;
+        if current_identity(&self.profile)? != self.expected_identity {
+            return Err(MintTokenError::AccountChanged);
+        }
+        save(&token, &self.profile)?;
+        Ok(token)
+    }
+
+    fn exchange(payload: &Value) -> Result<(Vec<u8>, u16), MintTokenError> {
+        let endpoint = Self::token_endpoint()?;
+        let builder = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none());
+        #[cfg(feature = "test-endpoints")]
+        let builder = builder.no_proxy();
+        let client = builder.build().map_err(|_| MintTokenError::Network)?;
+
+        let response = client
+            .post(endpoint)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .json(payload)
+            .send()
+            .map_err(|_| MintTokenError::Network)?;
+        let status = response.status().as_u16();
+        let mut data = Vec::new();
+        response
+            .take(131_073)
+            .read_to_end(&mut data)
+            .map_err(|_| MintTokenError::Network)?;
+        if data.len() > 131_072 {
+            return Err(MintTokenError::InvalidResponse);
+        }
+        Ok((data, status))
+    }
+}
+
+fn random_base64url(len: usize) -> Result<String, MintTokenError> {
+    let mut bytes = vec![0u8; len];
+    let mut urandom =
+        fs::File::open("/dev/urandom").map_err(|_| MintTokenError::InvalidResponse)?;
+    urandom
+        .read_exact(&mut bytes)
+        .map_err(|_| MintTokenError::InvalidResponse)?;
+    Ok(base64url_encode(&bytes))
+}
+
+fn base64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        let triple = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2275,5 +2573,172 @@ mod tests {
             ProfileKeychainItems::delete_command("weird'svc"),
             "security delete-generic-password -s 'weird'\\''svc'"
         );
+    }
+
+    #[test]
+    fn mint_token_flow_pkce_url_validation_and_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("alpha");
+        fs::create_dir_all(&cfg).unwrap();
+        let acct = Uuid::new_v4().to_string().to_lowercase();
+        let org = Uuid::new_v4().to_string().to_lowercase();
+        fs::write(
+            cfg.join(".claude.json"),
+            serde_json::json!({
+                "oauthAccount": {
+                    "accountUuid": acct,
+                    "organizationUuid": org,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let profile = Profile::new("claude-alpha", cfg.to_string_lossy().into_owned());
+        let flow = MintTokenFlow::start(profile.clone(), dir.path()).unwrap();
+        let url = reqwest::Url::parse(&flow.authorization_url()).unwrap();
+        assert_eq!(url.scheme(), "https");
+        assert_eq!(url.host_str(), Some("claude.com"));
+        assert_eq!(url.path(), "/cai/oauth/authorize");
+        let params: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
+        assert_eq!(params.get("code").map(String::as_str), Some("true"));
+        assert_eq!(
+            params.get("client_id").map(String::as_str),
+            Some(MintTokenFlow::CLIENT_ID)
+        );
+        assert_eq!(
+            params.get("scope").map(String::as_str),
+            Some("user:inference")
+        );
+        assert_eq!(
+            params.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
+        assert_eq!(params.get("state").map(String::as_str), Some(flow.state()));
+        // Verify PKCE S256 challenge matches verifier.
+        use sha2::{Digest, Sha256};
+        let expected_challenge = base64url_encode(&Sha256::digest(flow.verifier().as_bytes()));
+        assert_eq!(
+            params.get("code_challenge").map(String::as_str),
+            Some(expected_challenge.as_str())
+        );
+
+        // Invalid code / state mismatch rejections.
+        assert_eq!(
+            flow.build_exchange_payload("missing-state"),
+            Err(MintTokenError::InvalidCode)
+        );
+        assert_eq!(
+            flow.build_exchange_payload(&format!("#{}", flow.state())),
+            Err(MintTokenError::InvalidCode)
+        );
+        assert_eq!(
+            flow.build_exchange_payload("abc#wrong-state"),
+            Err(MintTokenError::StateMismatch)
+        );
+
+        // Successful exchange & identity verification.
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let response_body = serde_json::json!({
+            "access_token": "sk-ant-oat01-minted-browser-token",
+            "expires_in": 31_536_000,
+            "scope": "user:inference",
+            "token_type": "Bearer",
+            "account": { "uuid": acct },
+            "organization": { "uuid": org },
+        });
+        let mut saved_token: Option<MintToken> = None;
+        let pasted = format!("  auth-code-123#{} \n", flow.state());
+        let token = flow
+            .finish_with(
+                &pasted,
+                |p| MintAccountIdentity::cached(p, dir.path()),
+                |payload| {
+                    assert_eq!(payload["grant_type"], "authorization_code");
+                    assert_eq!(payload["code"], "auth-code-123");
+                    assert_eq!(payload["code_verifier"], flow.verifier());
+                    assert_eq!(payload["state"], flow.state());
+                    assert_eq!(payload["expires_in"], 31_536_000);
+                    Ok((serde_json::to_vec(&response_body).unwrap(), 200))
+                },
+                |tok, _| {
+                    saved_token = Some(tok.clone());
+                    Ok(())
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(token.access_token(), "sk-ant-oat01-minted-browser-token");
+        assert!(token.identity_verified());
+        assert_eq!(
+            token.expires_at,
+            Some(now + chrono::Duration::seconds(31_536_000))
+        );
+        assert_eq!(saved_token.as_ref(), Some(&token));
+
+        // Wrong account UUID -> AccountMismatch.
+        let wrong_body = serde_json::json!({
+            "access_token": "sk-ant-oat01-minted-browser-token",
+            "expires_in": 31_536_000,
+            "scope": "user:inference",
+            "token_type": "Bearer",
+            "account": { "uuid": Uuid::new_v4().to_string() },
+            "organization": { "uuid": org },
+        });
+        let mismatch = flow.finish_with(
+            &pasted,
+            |p| MintAccountIdentity::cached(p, dir.path()),
+            |_| Ok((serde_json::to_vec(&wrong_body).unwrap(), 200)),
+            |_, _| panic!("must not save mismatched account"),
+            now,
+        );
+        assert_eq!(mismatch, Err(MintTokenError::AccountMismatch));
+
+        // Broad scope -> InvalidResponse.
+        let broad_scope = serde_json::json!({
+            "access_token": "sk-ant-oat01-minted-browser-token",
+            "expires_in": 31_536_000,
+            "scope": "user:inference user:profile",
+            "account": { "uuid": acct },
+            "organization": { "uuid": org },
+        });
+        assert_eq!(
+            MintToken::parse_response(
+                &serde_json::to_vec(&broad_scope).unwrap(),
+                now,
+                &MintAccountIdentity::new(&acct, &org).unwrap()
+            ),
+            Err(MintTokenError::InvalidResponse)
+        );
+
+        // Non-200 -> ExchangeFailed.
+        let failed = flow.finish_with(
+            &pasted,
+            |p| MintAccountIdentity::cached(p, dir.path()),
+            |_| Ok((b"{\"error\":\"invalid_grant\"}".to_vec(), 400)),
+            |_, _| panic!("must not save on HTTP error"),
+            now,
+        );
+        assert_eq!(failed, Err(MintTokenError::ExchangeFailed));
+
+        // Identity changes mid-exchange -> AccountChanged.
+        let mut calls = 0;
+        let other_id = MintAccountIdentity::new(&Uuid::new_v4().to_string(), &org).unwrap();
+        let expected_id = MintAccountIdentity::new(&acct, &org).unwrap();
+        let changed = flow.finish_with(
+            &pasted,
+            |_| {
+                calls += 1;
+                if calls == 1 {
+                    Ok(expected_id.clone())
+                } else {
+                    Ok(other_id.clone())
+                }
+            },
+            |_| Ok((serde_json::to_vec(&response_body).unwrap(), 200)),
+            |_, _| panic!("must not save after account change"),
+            now,
+        );
+        assert_eq!(changed, Err(MintTokenError::AccountChanged));
     }
 }

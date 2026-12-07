@@ -1,6 +1,6 @@
 import AppKit
+import ClaudockCore
 import QuartzCore
-import UsageCore
 
 /// Opt-in scroll-performance probe. Set `CLAUDOCK_PERF_LOG=/path/perf.jsonl` (or pass
 /// `--perf-log /path/perf.jsonl`) to record frame intervals, long main run-loop busy

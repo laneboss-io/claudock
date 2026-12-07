@@ -1,5 +1,5 @@
+import ClaudockCore
 import SwiftUI
-import UsageCore
 
 struct ProfileManagerView: View {
     @ObservedObject var store: MonitorStore
@@ -218,6 +218,7 @@ struct ProfileManagerView: View {
             guard let credit = account?.credit else { return label + " · no local budget set" }
             return label + " · \(credit.leftText) left of \(credit.balanceText) estimated budget"
         }
+        if profile.authKind == .codex { return "Codex profile" }
         if store.isDemo && profile.authKind == .subscription { return "Inference token: demo preview" }
         if profile.isVertex || profile.discoveryNote != nil { return "Inference token unavailable for this profile" }
         if unavailableCredentialStatuses.contains(profile.id) {
@@ -258,7 +259,7 @@ struct ProfileManagerView: View {
         }
     }
     private var credentialStatusProfiles: [Profile] {
-        store.accounts.map(\.profile).filter { !$0.isVertex && $0.authKind != .vertex && $0.discoveryNote == nil }
+        store.accounts.map(\.profile).filter { !$0.isVertex && $0.authKind != .vertex && $0.authKind != .codex && $0.discoveryNote == nil }
     }
     private func readCredentialStatus(_ profile: Profile) async {
         guard !profile.isVertex, profile.discoveryNote == nil else { return }
@@ -555,7 +556,7 @@ private struct ProfileRow: View, Equatable {
                         .accessibilityIdentifier("replaceEndpointKey-\(profile.id)")
                         .accessibilityLabel("Replace the third-party endpoint key for \(profile.name)")
                         .help("Paste a new key for this endpoint; it replaces the key saved in Keychain")
-                } else {
+                } else if profile.authKind == .subscription {
                     Button(credentialButton, action: setCredential)
                         .buttonStyle(.bordered).controlSize(.small)
                         .disabled(actionsUnavailable || profile.isVertex || profile.discoveryNote != nil)

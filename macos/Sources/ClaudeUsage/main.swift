@@ -1,6 +1,6 @@
 import AppKit
+import ClaudockCore
 import CryptoKit
-import UsageCore
 
 if CommandLine.arguments.contains("--diagnose") || CommandLine.arguments.contains("--discover") || CommandLine.arguments.contains("--analytics") {
     let discoverOnly = CommandLine.arguments.contains("--discover")
@@ -58,7 +58,7 @@ if CommandLine.arguments.contains("--diagnose") || CommandLine.arguments.contain
                     : profile.authKind == .endpoint ? "endpoint" : "subscription"
                 print("\(profile.command) | \(profile.configDirectory) | \(profile.discoveryNote ?? (profile.isVertex ? "Vertex" : kind))")
             } else {
-                let result = await Task.detached { await readAccount(profile, fetcher: fetcher, maxAge: 0) }.value
+                let result = await Task.detached { readAccount(profile, fetcher: fetcher, maxAge: 0) }.value
                 var shown: UsageReading?, problem = result.error
                 switch result.usage {
                 case .current(let reading)?: shown = reading
@@ -75,7 +75,7 @@ if CommandLine.arguments.contains("--diagnose") || CommandLine.arguments.contain
                 print("\(profile.command): \(windows ?? problem?.localizedDescription ?? fallback)\(stale)")
             }
         }
-        await fetcher.finish()
+        fetcher.finish()
         exit(0)
     }
     RunLoop.main.run()

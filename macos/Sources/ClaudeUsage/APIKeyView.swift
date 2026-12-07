@@ -1,5 +1,5 @@
+import ClaudockCore
 import SwiftUI
-import UsageCore
 
 /// Replaces the Console API key of an API-key profile, or the key of a third-party endpoint profile. The key is never displayed.
 struct APIKeyView: View {

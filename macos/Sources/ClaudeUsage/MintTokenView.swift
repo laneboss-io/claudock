@@ -1,6 +1,6 @@
-import SwiftUI
 import AppKit
-import UsageCore
+import ClaudockCore
+import SwiftUI
 
 struct MintTokenView: View {
     private enum Mode: Hashable { case paste, browser }

@@ -416,4 +416,100 @@ final class ClaudockCoreTests: XCTestCase {
             XCTAssertTrue(script.contains("'--resume' 'abc'"))
         }
     }
+
+    func testAnalyticsMintFlowCredentialDetailsAndReadAccountThroughFFI() async throws {
+        try withTempHome { home in
+            try withFileCredentialStore(in: home) {
+                let added = try ProfileManager.add(name: "alpha", home: home.path)
+                let cfgURL = URL(fileURLWithPath: added.configDirectory, isDirectory: true)
+                let acctUUID = UUID().uuidString.lowercased()
+                let orgUUID = UUID().uuidString.lowercased()
+                let stateObj: [String: Any] = [
+                    "oauthAccount": [
+                        "emailAddress": "alpha@example.test",
+                        "accountUuid": acctUUID,
+                        "organizationUuid": orgUUID,
+                    ],
+                ]
+                try JSONSerialization.data(withJSONObject: stateObj)
+                    .write(to: cfgURL.appendingPathComponent(".claude.json"))
+
+                // CredentialStore.details returns email without touching tokens.
+                let details = CredentialStore.details(for: added, includePlan: false, home: home.path)
+                XCTAssertEqual(details.email, "alpha@example.test")
+                XCTAssertNil(details.plan)
+
+                // MintTokenFlow start generates PKCE authorization URL.
+                let flow = try MintTokenFlow(profile: added, home: home.path)
+                XCTAssertEqual(flow.authorizationURL.host, "claude.com")
+                XCTAssertTrue(flow.authorizationURL.absoluteString.contains("scope=user%3Ainference"))
+                XCTAssertTrue(flow.authorizationURL.absoluteString.contains("code_challenge_method=S256"))
+
+                // SessionAnalytics + incremental cache round-trip through FFI.
+                let projects = cfgURL.appendingPathComponent("projects/-Users-tester-proj", isDirectory: true)
+                try FileManager.default.createDirectory(at: projects, withIntermediateDirectories: true)
+                let sessionURL = projects.appendingPathComponent("11111111-1111-4111-8111-111111111111.jsonl")
+                let now = ISO8601DateFormatter().date(from: "2026-09-08T12:00:00Z")!
+                let since = now.addingTimeInterval(-6 * 86_400)
+                let record: [String: Any] = [
+                    "type": "assistant",
+                    "timestamp": "2026-09-08T11:30:00Z",
+                    "cwd": "/Users/tester/proj",
+                    "message": [
+                        "id": "msg-swift-1",
+                        "usage": [
+                            "input_tokens": 120,
+                            "output_tokens": 30,
+                            "cache_read_input_tokens": 40,
+                            "cache_creation_input_tokens": 10,
+                        ],
+                    ],
+                ]
+                let line = String(decoding: try JSONSerialization.data(withJSONObject: record), as: UTF8.self) + "\n"
+                try Data(line.utf8).write(to: sessionURL)
+
+                let cacheURL = home.appendingPathComponent("cache/analytics.json")
+                let cache = SessionAnalyticsCache(url: cacheURL, writeInterval: 0)
+                let snap1 = SessionAnalytics.scan(
+                    profiles: [added],
+                    since: since,
+                    now: now,
+                    cache: cache,
+                    home: home.path,
+                    tzOffsetSecs: 0
+                )
+                XCTAssertFalse(snap1.truncated)
+                XCTAssertEqual(snap1.totals, TokenTotals(input: 120, output: 30, cacheRead: 40, cacheWrite: 10))
+                XCTAssertEqual(snap1.totals.total, 200)
+                XCTAssertEqual(snap1.scannedFiles, 1)
+                XCTAssertEqual(snap1.eligibleFiles, 1)
+                XCTAssertEqual(snap1.daily.count, 7)
+                XCTAssertEqual(snap1.daily.last?.tokens, 200)
+                XCTAssertTrue(FileManager.default.fileExists(atPath: cacheURL.path))
+
+                let snap2 = SessionAnalytics.scan(
+                    profiles: [added],
+                    since: since,
+                    now: now,
+                    cache: cache,
+                    home: home.path,
+                    tzOffsetSecs: 0
+                )
+                XCTAssertEqual(snap2, snap1)
+                XCTAssertLessThan(cache.lastReadBytes, 128)
+
+                // UsageFetcher.readAccount + APICreditStore + AccountAvailability.
+                let con = try ProfileManager.addConsoleLoginProfile(name: "team", home: home.path)
+                _ = try APICreditStore.setBalance(Decimal(100), profile: con, home: home.path)
+                let fetcher = UsageFetcher(home: home.path, lockWait: 2)
+                let reading = fetcher.readAccount(con, maxAge: 0, renew: true)
+                fetcher.finish()
+                XCTAssertEqual(reading.credit?.balanceText, "$100.00")
+                XCTAssertEqual(
+                    AccountAvailability.classify(profile: con, snapshot: nil, error: nil, credit: reading.credit, now: now),
+                    .available
+                )
+            }
+        }
+    }
 }

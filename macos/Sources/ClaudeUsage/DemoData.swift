@@ -1,29 +1,30 @@
+import ClaudockCore
 import Foundation
 
 /// Synthetic preview data; no account, Keychain, filesystem, or network reads.
-public enum DemoData {
-    public static var profiles: [Profile] { profiles(count: 4) }
+enum DemoData {
+    static var profiles: [Profile] { profiles(count: 4) }
     /// One Console API-key profile, kept out of `profiles` so the subscription previews keep their names.
-    public static let apiKeyProfile = Profile(command: "claude-console", configDirectory: "/Users/demo/.claude-console",
-                                              managed: true, authKind: .apiKey)
+    static let apiKeyProfile = Profile(command: "claude-console", configDirectory: "/Users/demo/.claude-console",
+                                       managed: true, authKind: .apiKey)
     /// One Console-login profile, signed in to a synthetic Console organization.
-    public static let consoleLoginProfile = Profile(command: "claude-team", configDirectory: "/Users/demo/.claude-team",
-                                                    managed: true, authKind: .consoleLogin)
-    public static let consoleOrganization = "Demo Labs LLC"
+    static let consoleLoginProfile = Profile(command: "claude-team", configDirectory: "/Users/demo/.claude-team",
+                                             managed: true, authKind: .consoleLogin)
+    static let consoleOrganization = "Demo Labs LLC"
     /// One third-party endpoint profile, pinned to one model.
-    public static let endpointProfile = Profile(command: "claude-deepseek", configDirectory: "/Users/demo/.claude-deepseek", managed: true,
-                                                authKind: .endpoint,
-                                                endpoint: try! EndpointConfiguration(baseURL: "https://api.deepseek.com/anthropic", model: "deepseek-flash"))
+    static let endpointProfile = Profile(command: "claude-deepseek", configDirectory: "/Users/demo/.claude-deepseek", managed: true,
+                                         authKind: .endpoint,
+                                         endpoint: try! EndpointConfiguration(baseURL: "https://api.deepseek.com/anthropic", model: "deepseek-flash"))
 
     /// The first four previews keep their documented names; larger previews add numbered profiles.
-    public static func profiles(count: Int) -> [Profile] {
+    static func profiles(count: Int) -> [Profile] {
         let names = ["personal", "studio", "weekend", "research"]
         return (0..<max(0, count)).map { index in
             let name = index < names.count ? names[index] : String(format: "demo-%02d", index + 1)
             return Profile(command: "claude-" + name, configDirectory: "/Users/demo/.claude-" + name)
         }
     }
-    public static func usage(index: Int, now: Date = Date()) -> UsageSnapshot {
+    static func usage(index: Int, now: Date = Date()) -> UsageSnapshot {
         guard index >= 4 else {
             let session = [82.0, 100, 7, 91][index]
             let week = [41.0, 81, 16, 64][index]
@@ -56,20 +57,20 @@ public enum DemoData {
     /// Stands in for an inference-token Keychain lookup in previews: blocks for about as
     /// long as a `security` subprocess (30–80 ms) and reports no token, without reading
     /// Keychain or files.
-    public static func mintStatus(profile: Profile) -> MintTokenStatus {
+    static func mintStatus(profile: Profile) -> MintTokenStatus {
         let seed = profile.command.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xFFFF }
         Thread.sleep(forTimeInterval: 0.030 + Double(seed % 51) / 1000)
         return .notConfigured
     }
     /// Stands in for an API-key Keychain lookup in previews: the synthetic key is always saved.
-    public static func apiKeySaved(profile: Profile) -> Bool { profile.authKind == .apiKey }
+    static func apiKeySaved(profile: Profile) -> Bool { profile.authKind == .apiKey }
     /// Stands in for the Console sign-in Keychain check in previews: the synthetic profile is signed in.
-    public static func consoleSignedIn(profile: Profile) -> Bool { profile.authKind == .consoleLogin }
+    static func consoleSignedIn(profile: Profile) -> Bool { profile.authKind == .consoleLogin }
     /// The demo API-key profile's Console credit, set three days ago, without reading the ledger.
-    public static func apiKeyCredit(now: Date = Date()) -> APICreditStatus {
+    static func apiKeyCredit(now: Date = Date()) -> APICreditStatus {
         APICreditStatus(balance: 200, spent: Decimal(string: "12.58")!, asOf: now.addingTimeInterval(-3 * 86_400))
     }
-    public static func analytics(days: Int) -> AnalyticsSnapshot {
+    static func analytics(days: Int) -> AnalyticsSnapshot {
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: Date())
         let daily = (0..<days).map { offset in

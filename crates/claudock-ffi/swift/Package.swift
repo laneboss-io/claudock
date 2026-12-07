@@ -3,9 +3,20 @@ import Foundation
 import PackageDescription
 
 let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-let releaseLibDir = packageDir
-    .appendingPathComponent("../../../target/release")
-    .standardizedFileURL.path
+let env = ProcessInfo.processInfo.environment
+let releaseLibDir: String = {
+    if let explicit = env["CLAUDOCK_FFI_LIB_DIR"], !explicit.isEmpty {
+        return URL(fileURLWithPath: explicit).standardizedFileURL.path
+    }
+    if let cargoTarget = env["CARGO_TARGET_DIR"], !cargoTarget.isEmpty {
+        return URL(fileURLWithPath: cargoTarget)
+            .appendingPathComponent("release")
+            .standardizedFileURL.path
+    }
+    return packageDir
+        .appendingPathComponent("../../../target/release")
+        .standardizedFileURL.path
+}()
 
 let package = Package(
     name: "ClaudockCore",

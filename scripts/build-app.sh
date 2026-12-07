@@ -11,7 +11,11 @@ if [ "$#" -gt 1 ]; then
     exit 2
 fi
 if [ "$(uname -s)" != Darwin ]; then
-    echo "Claudock requires macOS to build." >&2
+    echo "Claudock.app requires macOS to build." >&2
+    exit 1
+fi
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "Building Claudock requires a Rust toolchain (cargo). Install it from https://rustup.rs" >&2
     exit 1
 fi
 if [ -z "${DEVELOPER_DIR:-}" ] && [ -d /Applications/Xcode.app/Contents/Developer ]; then
@@ -27,21 +31,25 @@ if [ -e "$APP" ] || [ -L "$APP" ]; then
 fi
 
 cd "$ROOT"
-# Keep SwiftPM's SQLite database and all generated files out of cloud-synced
-# source folders, which can invalidate an active build database or signature.
+# Keep Cargo target outputs, SwiftPM's SQLite database, and all generated files out of
+# cloud-synced source folders, which can invalidate an active build database or signature.
 STAGE=$(mktemp -d "${TMPDIR:-/private/tmp}/claudock-app.XXXXXX")
 trap 'rm -rf "$STAGE"' EXIT
+
+CARGO_TARGET_DIR="$STAGE/cargo-target" cargo build --release -p claudock-cli -p claudock-ffi --manifest-path "$ROOT/Cargo.toml"
+FFI_LIB_DIR="$STAGE/cargo-target/release"
+
 export CLANG_MODULE_CACHE_PATH="$STAGE/.mc"
+export CLAUDOCK_FFI_LIB_DIR="$FFI_LIB_DIR"
 BUILD_FLAGS=(--cache-path "$STAGE/.swiftpm-cache" --config-path "$STAGE/.swiftpm-config"
     --security-path "$STAGE/.swiftpm-security" -Xswiftc -module-cache-path -Xswiftc "$STAGE/.mc")
-xcrun swift build --package-path "$ROOT" -c release --product claudock --scratch-path "$STAGE/cli-build" "${BUILD_FLAGS[@]}"
-CLI_BINARY_DIR=$(xcrun swift build --package-path "$ROOT" -c release --scratch-path "$STAGE/cli-build" "${BUILD_FLAGS[@]}" --show-bin-path)
 xcrun swift build --package-path "$ROOT/macos" -c release --product ClaudockApp --scratch-path "$STAGE/app-build" "${BUILD_FLAGS[@]}"
 APP_BINARY_DIR=$(xcrun swift build --package-path "$ROOT/macos" -c release --scratch-path "$STAGE/app-build" "${BUILD_FLAGS[@]}" --show-bin-path)
+
 BUNDLE="$STAGE/Claudock.app"
 mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
 cp "$APP_BINARY_DIR/ClaudockApp" "$BUNDLE/Contents/MacOS/ClaudockApp"
-cp "$CLI_BINARY_DIR/claudock" "$BUNDLE/Contents/MacOS/claudock"
+cp "$FFI_LIB_DIR/claudock" "$BUNDLE/Contents/MacOS/claudock"
 cp "$ROOT/LICENSE" "$BUNDLE/Contents/Resources/License.txt"
 chmod 755 "$BUNDLE/Contents/MacOS/ClaudockApp" "$BUNDLE/Contents/MacOS/claudock"
 # Remove local object-file paths from release debug maps before signing.

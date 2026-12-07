@@ -1,15 +1,31 @@
-# Optional macOS extension
+# Optional macOS app
 
-The menu bar app lives here and depends on the repository root's `UsageCore`
-library through a relative Swift package dependency. The `claudock` CLI builds
-and installs from the root without this extension.
+The menu bar app lives here as a thin SwiftUI + AppKit shell over the shared Rust
+kernel (`crates/claudock-core`), linked statically via `crates/claudock-ffi/swift`
+(`ClaudockCore` / `libclaudock_ffi.a`). The `claudock` CLI builds and installs
+directly from the Rust workspace on both macOS and Linux without this directory.
 
-Build the app executable with `xcrun swift build --package-path macos` from the
-repository root. To package it, run `./scripts/build-app.sh dist/development`.
-The bundle retains `Contents/MacOS/ClaudockApp` and `Contents/MacOS/claudock`
-for existing callers. Choose a fresh output directory for each bundle build.
+To build or test the app directly during development:
 
-The WidgetKit widget will land in this directory in phase 2.
+```sh
+cargo build --release -p claudock-ffi
+xcrun swift test --package-path macos
+xcrun swift build --package-path macos
+```
 
-See the [development guide](../CONTRIBUTING.md) and
+Set `CLAUDOCK_FFI_LIB_DIR` if `libclaudock_ffi.a` was built into a custom
+`CARGO_TARGET_DIR`.
+
+To package the full `.app` bundle (with both `Contents/MacOS/ClaudockApp` and
+the Rust `Contents/MacOS/claudock` CLI):
+
+```sh
+./scripts/build-app.sh dist/development
+```
+
+Choose a fresh output directory for each bundle build. A future WidgetKit widget
+will live in this directory and link the same `ClaudockCore` package.
+
+See the [development guide](../CONTRIBUTING.md),
+[architecture notes](../docs/ARCHITECTURE.md), and
 [release checklist](../docs/RELEASING.md).

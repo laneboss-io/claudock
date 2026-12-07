@@ -1,5 +1,5 @@
 import AppKit
-import UsageCore
+import ClaudockCore
 
 enum TerminalLauncher {
     static var executable: String? {

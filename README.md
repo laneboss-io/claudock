@@ -8,7 +8,7 @@ A command-line tool for people with more than one Claude account. The `claudock`
 
 ## Install
 
-The CLI requires macOS 14 or newer and Swift 6 or newer to build. Install [Claude Code](https://code.claude.com/docs/en/setup) to sign in and start sessions. Apple Silicon is validated; Intel is unverified.
+The CLI runs on macOS and Linux and requires a Rust toolchain (`cargo`) to build from source. Install [Claude Code](https://code.claude.com/docs/en/setup) to sign in and start sessions. Apple Silicon macOS and Linux x86_64/arm64 are supported; Intel macOS is unverified.
 
 From a source checkout:
 
@@ -20,13 +20,13 @@ export PATH="$HOME/.local/bin:$PATH"
 claudock --help
 ```
 
-The installer builds only the root `claudock` product in release mode and copies it to `~/.local/bin/claudock`. It needs no sudo and builds no app. Add the prefix directory to your shell's `PATH` for future Terminal tabs. To choose another binary directory, pass it as the first argument:
+The installer builds only the `claudock-cli` Rust binary in release mode and copies it to `~/.local/bin/claudock`. It needs no sudo and builds no app. Add the prefix directory to your shell's `PATH` for future Terminal tabs. To choose another binary directory, pass it as the first argument:
 
 ```sh
 ./scripts/install-cli.sh "$HOME/bin"
 ```
 
-The prefix is the directory that receives `claudock` directly; the installer does not append another `bin` directory. To build without installing, run `xcrun swift build --product claudock` at the repository root. The optional app has its own Swift package in [`macos/`](macos/README.md).
+The prefix is the directory that receives `claudock` directly; the installer does not append another `bin` directory. To build without installing, run `cargo build --release -p claudock-cli` at the repository root. The optional macOS app has its own Swift package in [`macos/`](macos/README.md) linking the shared Rust kernel (`crates/claudock-ffi`).
 
 ## Commands
 
@@ -71,14 +71,14 @@ The app also includes a CLI at `Claudock.app/Contents/MacOS/claudock` for existi
 <details>
 <summary>Build the optional app from source</summary>
 
-Building needs full Xcode 16 or newer. Open Xcode once to finish its setup, then run:
+Building needs a Rust toolchain (`cargo`) and full Xcode 16 or newer (Swift 6+). Open Xcode once to finish its setup, then run:
 
 ```sh
 ./scripts/build-app.sh dist/development
 open 'dist/development/Claudock.app'
 ```
 
-The script builds the CLI from the root and the app from `macos/`, then packages both in the same bundle layout. Choose a fresh output directory for each build. You can also run `./scripts/bootstrap.sh` or double-click **Bootstrap.command** to check the toolchain, run the tests, build the optional app, and open it. Quit the app before moving it to Applications.
+The script builds the Rust CLI (`claudock-cli`) and static FFI kernel (`libclaudock_ffi.a`), then builds the SwiftUI app from `macos/` statically linked against `libclaudock_ffi.a` and packages both executables in the same bundle layout. Choose a fresh output directory for each build. You can also run `./scripts/bootstrap.sh` or double-click **Bootstrap.command** to check the toolchains, run the tests, build the optional app, and open it. Quit the app before moving it to Applications.
 
 The build targets your Mac's architecture. Apple Silicon is validated; Intel is unverified. See the [development guide](CONTRIBUTING.md) and the [build and release details](docs/RELEASING.md).
 
@@ -604,7 +604,7 @@ Claudock is an independent open-source project, unaffiliated with Anthropic. Liv
 
 [Report a bug](https://github.com/laneboss-io/claudock/issues) with what you clicked, what you expected, and your macOS and Claude Code versions. Use demo screenshots or redact account details. Report security issues through the [private reporting guidance](SECURITY.md).
 
-Contributions to profile discovery, compatibility, and accessibility are welcome. The root Swift package contains the CLI, `UsageCore`, and core tests. The optional app in `macos/` uses SwiftUI and AppKit and depends on that core by relative path. There are no third-party Swift package dependencies. Read the [contribution guide](CONTRIBUTING.md) and the [architecture notes](docs/ARCHITECTURE.md).
+Contributions to profile discovery, compatibility, and accessibility are welcome. The root Cargo workspace contains the shared Rust kernel (`crates/claudock-core`), the C/Swift FFI bridge (`crates/claudock-ffi`), and the CLI (`crates/claudock-cli`). The optional macOS app in `macos/` uses SwiftUI and AppKit and statically links `ClaudockCore` (`libclaudock_ffi.a`) by relative path. Read the [contribution guide](CONTRIBUTING.md) and the [architecture notes](docs/ARCHITECTURE.md).
 
 ## License
 

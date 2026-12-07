@@ -1,6 +1,6 @@
 import AppKit
+import ClaudockCore
 import Combine
-import UsageCore
 
 struct AccountState: Identifiable, Equatable {
     var id: String { profile.id }
@@ -43,7 +43,7 @@ struct AccountState: Identifiable, Equatable {
         case .apiKey: return "Console API key"
         case .consoleLogin: return organization.map { "Console login · " + $0 } ?? "Console login"
         case .vertex: return profile.vertex.map { "Vertex AI · " + $0.project + " · " + $0.region } ?? "Vertex AI"
-        case .subscription, .endpoint: return nil
+        case .subscription, .endpoint, .codex: return nil
         }
     }
 
@@ -54,19 +54,6 @@ struct AccountState: Identifiable, Equatable {
 
     /// Billed per token, by a Console organization or a third-party provider, rather than within a subscription's limits.
     var billedPerToken: Bool { profile.authKind.tracksCredit || profile.authKind.isEndpoint }
-}
-
-struct AccountReading: Sendable {
-    var email: String?
-    /// For a subscription profile without any reading, the plan its login names.
-    var plan: SubscriptionPlan?
-    /// A subscription profile's quota.
-    var usage: UsageResult?
-    /// Why the profile has no subscription quota to read.
-    var error: MonitorError?
-    var credit: APICreditStatus?
-    var creditError: String?
-    var organization: String?
 }
 
 /// The order of the Accounts list.
@@ -131,36 +118,17 @@ struct AccountGroup: Identifiable {
     let accounts: [AccountState]
 }
 
-/// Subscription quota comes through `fetcher`, which reuses a reading younger than `maxAge` from the cache shared
-/// with `claudock usage` and requests nothing for a profile cooling down after HTTP 429.
-func readAccount(_ profile: Profile, fetcher: UsageFetcher, maxAge: TimeInterval) async -> AccountReading {
-    if let note = profile.discoveryNote { return AccountReading(error: .unsupported(note)) }
-    if profile.isVertex { return AccountReading(error: .unsupported("Vertex AI · billed through Google Cloud. Claude subscription limits do not apply.")) }
-    // A third-party endpoint bills per token and has nothing to read: no Claude login, limits, or Console credit.
-    if profile.authKind.isEndpoint { return AccountReading() }
-    // Billed per token: no Claude login or subscription limits to read, only the local credit ledger
-    // and, for a Console sign-in, the organization Claude Code recorded.
-    if profile.authKind.tracksCredit {
-        let organization = profile.authKind == .consoleLogin ? ConsoleLogin.organizationName(profile: profile) : nil
-        do { return AccountReading(credit: try APICreditStore.status(profile: profile), organization: organization) }
-        catch { return AccountReading(creditError: error.localizedDescription, organization: organization) }
-    }
-    let usage = await fetcher.reading(for: profile, maxAge: maxAge, fetch: subscriptionReading)
-    // Without any reading the plan still comes from the login.
-    var plan: SubscriptionPlan?
-    if case .failed = usage { plan = try? CredentialStore.read(profile: profile).subscriptionPlan }
-    return AccountReading(email: CredentialStore.email(for: profile), plan: plan, usage: usage)
+/// Subscription quota comes through `fetcher`, which delegates to the shared Rust kernel
+/// (`libclaudock_ffi.a`) with `renew: true` (XARA-safe 3-tier `/usr/bin/security` writer),
+/// reusing readings younger than `maxAge` from the shared cache and respecting HTTP 429 cooldowns.
+func readAccount(_ profile: Profile, fetcher: UsageFetcher, maxAge: TimeInterval) -> AccountReading {
+    fetcher.readAccount(profile, maxAge: maxAge, renew: true)
 }
 
 /// The account and plan a row names while its profile cools down and nothing is requested for it.
 func accountDetails(_ profile: Profile, knownPlan: SubscriptionPlan?) -> (email: String?, plan: SubscriptionPlan?) {
-    (CredentialStore.email(for: profile), knownPlan ?? (try? CredentialStore.read(profile: profile).subscriptionPlan))
-}
-
-/// One quota request, renewing an expired or rejected access token once.
-@Sendable func subscriptionReading(_ profile: Profile) async throws -> UsageReading {
-    let credentials = try CredentialStore.read(profile: profile)
-    return UsageReading(plan: credentials.subscriptionPlan, snapshot: try await UsageClient.fetch(profile: profile, credentials: credentials))
+    let details = CredentialStore.details(for: profile, includePlan: knownPlan == nil)
+    return (details.email, knownPlan ?? details.plan)
 }
 
 @MainActor final class MonitorStore: ObservableObject {
@@ -289,7 +257,7 @@ func accountDetails(_ profile: Profile, knownPlan: SubscriptionPlan?) -> (email:
                 ("consoleLogin", "Console sign-ins", { $0.authKind == .consoleLogin }),
                 ("endpoint", "Third-party endpoints", { $0.authKind == .endpoint }),
                 ("vertex", "Vertex AI", { $0.authKind == .vertex }),
-                ("other", "Other", { ($0.isVertex || $0.discoveryNote != nil) && $0.authKind == .subscription })
+                ("other", "Other", { (($0.isVertex || $0.discoveryNote != nil) && $0.authKind == .subscription) || $0.authKind == .codex })
             ]
             return kinds.map { id, title, matches in AccountGroup(id: id, title: title, accounts: accounts.filter { matches($0.profile) }) }
                 .filter { !$0.accounts.isEmpty }
@@ -310,7 +278,7 @@ func accountDetails(_ profile: Profile, knownPlan: SubscriptionPlan?) -> (email:
     var subscriptionCount: Int { accounts.filter { !$0.profile.isVertex && $0.profile.authKind == .subscription }.count }
     var attentionCount: Int {
         max(profileError == nil ? 0 : 1, accounts.filter {
-            guard !$0.profile.isVertex, !$0.profile.authKind.isEndpoint else { return false }
+            guard !$0.profile.isVertex, !$0.profile.authKind.isEndpoint, $0.profile.authKind != .codex else { return false }
             if $0.profile.authKind.tracksCredit { return $0.credit?.isLow == true }
             return $0.error != nil || ($0.snapshot?.peak ?? 0) >= 90
         }.count)
@@ -399,7 +367,7 @@ func accountDetails(_ profile: Profile, knownPlan: SubscriptionPlan?) -> (email:
                 }
                 accounts[index].loading = true
                 let creditSave = creditSaves[profile.id]
-                let reading = await Task.detached(priority: .utility) { await readAccount(profile, fetcher: fetcher, maxAge: maxAge) }.value
+                let reading = await Task.detached(priority: .utility) { readAccount(profile, fetcher: fetcher, maxAge: maxAge) }.value
                 var updated = accounts[index]
                 updated.loading = false
                 updated.email = reading.email
@@ -419,7 +387,7 @@ func accountDetails(_ profile: Profile, knownPlan: SubscriptionPlan?) -> (email:
                 accounts[index] = updated
                 statusChanged?()
             }
-            await fetcher.finish()
+            fetcher.finish()
             now = Date(); lastRefresh = now; nextRefresh = now.addingTimeInterval(interval)
             refreshing = false; statusChanged?()
             if refreshPending { refreshPending = false; refresh() }

@@ -1,6 +1,6 @@
-import SwiftUI
+import ClaudockCore
 import ServiceManagement
-import UsageCore
+import SwiftUI
 
 let canvas = Color(nsColor: NSColor(name: nil) { appearance in
     appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? NSColor(red: 0.105, green: 0.10, blue: 0.095, alpha: 1) : NSColor(red: 0.97, green: 0.96, blue: 0.93, alpha: 1)

@@ -1,5 +1,5 @@
+import ClaudockCore
 import SwiftUI
-import UsageCore
 
 struct SessionsView: View {
     @ObservedObject var store: MonitorStore

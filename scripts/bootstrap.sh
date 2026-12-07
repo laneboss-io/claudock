@@ -9,6 +9,10 @@ fail() { echo "Claudock: $*" >&2; exit 1; }
 OS_VERSION=$(/usr/bin/sw_vers -productVersion)
 [ "${OS_VERSION%%.*}" -ge 14 ] || fail "macOS $OS_VERSION is too old. Update to macOS 14 or newer."
 
+if ! command -v cargo >/dev/null 2>&1; then
+    fail "Building Claudock requires a Rust toolchain (cargo). Install it from https://rustup.rs and try again."
+fi
+
 if [ -z "${DEVELOPER_DIR:-}" ] && [ -d /Applications/Xcode.app/Contents/Developer ]; then
     export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 fi
@@ -23,8 +27,12 @@ esac
 [ "$SWIFT_MAJOR" -ge 6 ] || fail "Swift 6 or newer is required. Update Xcode to version 16 or newer."
 
 cd "$ROOT"
-echo "Testing Claudock…"
-/usr/bin/xcrun swift test
+echo "Testing Claudock Rust kernel…"
+cargo test --workspace
+cargo build --release -p claudock-ffi
+echo "Testing Claudock macOS app…"
+/usr/bin/xcrun swift test --package-path "$ROOT/crates/claudock-ffi/swift"
+/usr/bin/xcrun swift test --package-path "$ROOT/macos"
 mkdir -p "$ROOT/dist"
 # Each bootstrap uses a fresh directory and never overwrites a running app.
 OUTPUT=$(mktemp -d "$ROOT/dist/Build.XXXXXX")

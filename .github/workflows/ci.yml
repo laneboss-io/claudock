@@ -1,4 +1,4 @@
-name: macOS
+name: CI
 
 on:
   push:
@@ -8,26 +8,62 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   test-and-package:
-    runs-on: macos-15
-    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
-        run: xcrun swift --version
-      - name: Tests
-        run: xcrun swift test
-      - name: CLI process and argument smoke checks
-        run: python3 Tests/CLIIntegration/check.py
+        run: |
+          rustup component add rustfmt clippy
+          rustc --version
+          cargo --version
+          if [ "$RUNNER_OS" = "macOS" ]; then xcrun swift --version; fi
+      - name: Rust format check
+        run: cargo fmt --check
+      - name: Clippy (default features)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (test-endpoints feature)
+        run: cargo clippy --workspace --all-targets --features claudock-core/test-endpoints,claudock-cli/test-endpoints -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace --features claudock-core/test-endpoints,claudock-cli/test-endpoints
+      - name: Install CLI smoke check
+        run: |
+          TMP_PREFIX=$(mktemp -d "${TMPDIR:-/tmp}/claudock-cli-ci.XXXXXX")
+          scripts/install-cli.sh "$TMP_PREFIX"
+          "$TMP_PREFIX/claudock" --version
+          rm -rf "$TMP_PREFIX"
+      - name: Build Rust FFI static library
+        if: runner.os == 'macOS'
+        run: cargo build --release -p claudock-ffi -p claudock-cli
+      - name: Swift FFI wrapper tests
+        if: runner.os == 'macOS'
+        run: xcrun swift test --package-path crates/claudock-ffi/swift
+      - name: macOS app tests
+        if: runner.os == 'macOS'
+        run: xcrun swift test --package-path macos
       - name: Package app
+        if: runner.os == 'macOS'
         run: scripts/build-app.sh
+      - name: Verify packaged executables
+        if: runner.os == 'macOS'
+        run: |
+          dist/Claudock.app/Contents/MacOS/claudock --version
+          dist/Claudock.app/Contents/MacOS/ClaudockApp --analytics
+          otool -L dist/Claudock.app/Contents/MacOS/ClaudockApp
       - name: Preserve the application bundle
+        if: runner.os == 'macOS'
         run: ditto -c -k --norsrc --noextattr --keepParent 'dist/Claudock.app' 'dist/Claudock-macOS.zip'
       - name: Upload local-build artifact
+        if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
         with:
           name: Claudock-macOS-build

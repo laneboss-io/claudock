@@ -4,6 +4,7 @@
 //! service naming, locking protocols, and error semantics used by the macOS
 //! Swift application and cross-platform CLI.
 
+pub mod analytics;
 pub mod credentials;
 pub mod credit;
 pub mod credit_launch;
@@ -17,6 +18,10 @@ pub mod shell;
 pub mod swap;
 pub mod usage;
 
+pub use analytics::{
+    AnalyticsSnapshot, CachedRecord, CalendarTimeZone, DailyTokens, ProfileTokens,
+    SHARED_PROFILE_COMMAND, SessionAnalytics, SessionAnalyticsCache, SessionRecord, TokenTotals,
+};
 pub use credentials::{
     CredentialSource, CredentialStore, Credentials, StoredCredentials, SubscriptionPlan,
 };
@@ -49,7 +54,7 @@ pub use profile::{
 pub use secrets::{
     APIKeyError, APIKeyStore, ConsoleAPIKey, ConsoleLogin, ConsoleLoginError, EndpointAPIKey,
     EndpointKeyError, EndpointKeyStore, MintAccountIdentity, MintToken, MintTokenError,
-    MintTokenProvenance, MintTokenStatus, MintTokenStore, ProfileKeychainItem,
+    MintTokenFlow, MintTokenProvenance, MintTokenStatus, MintTokenStore, ProfileKeychainItem,
     ProfileKeychainItemKind, ProfileKeychainItems, ProfileKeychainLookup, is_control_or_format,
 };
 pub use shell::{ShellIntegration, ShellIntegrationError};

@@ -4,6 +4,15 @@ import Foundation
 public struct KernelError: Error, LocalizedError, Equatable, Decodable, Sendable {
     public let code: String
     public let message: String
+    public let retryAt: Date?
+    public let statusCode: Int?
+
+    public init(code: String, message: String, retryAt: Date? = nil, statusCode: Int? = nil) {
+        self.code = code
+        self.message = message
+        self.retryAt = retryAt
+        self.statusCode = statusCode
+    }
 
     public var errorDescription: String? { message }
 }
@@ -140,6 +149,21 @@ public struct KernelFetchPassResult: Decodable, Equatable, Sendable {
     public let profiles: [KernelFetchRow]
 }
 
+public struct KernelAccountReading: Decodable, Equatable, Sendable {
+    public let email: String?
+    public let plan: String?
+    public let usage: KernelFetchRowResult?
+    public let error: KernelError?
+    public let credit: KernelCreditStatus?
+    public let creditError: String?
+    public let organization: String?
+}
+
+public struct KernelCredentialDetails: Decodable, Equatable, Sendable {
+    public let email: String?
+    public let plan: String?
+}
+
 public struct KernelKeyStatus: Decodable, Equatable, Sendable {
     public let saved: Bool
     public let service: String
@@ -160,6 +184,17 @@ public struct KernelMintTokenStatus: Decodable, Equatable, Sendable {
 public struct KernelMintTokenDeleteResult: Decodable, Equatable, Sendable {
     public let deleted: Bool
     public let service: String
+}
+
+public struct KernelMintTokenFlowStart: Decodable, Equatable, Sendable {
+    public let flowId: String
+    public let authorizationURL: String
+}
+
+public struct KernelMintTokenFlowResult: Decodable, Equatable, Sendable {
+    public let expiresAt: Date?
+    public let provenance: String
+    public let identityVerified: Bool
 }
 
 public struct KernelKeychainItem: Decodable, Equatable, Sendable {
@@ -187,12 +222,21 @@ public struct KernelCreditStatus: Decodable, Equatable, Sendable {
     public let asOf: Date
 }
 
+public struct KernelAnalyticsResult: Decodable, Equatable, Sendable {
+    public let snapshot: AnalyticsSnapshot
+    public let lastReadBytes: Int64
+}
+
 private struct CreditStatusBox: Decodable {
     let status: KernelCreditStatus?
 }
 
 private struct ExecutablePathBox: Decodable {
     let path: String?
+}
+
+private struct FetcherIDBox: Decodable {
+    let fetcherId: String
 }
 
 public enum ClaudockKernel {
@@ -222,6 +266,120 @@ public enum ClaudockKernel {
 
     public static func fetchUsagePass(_ request: KernelFetchRequest) throws -> KernelFetchPassResult {
         try callJSON(request, claudock_fetch_usage_pass_json)
+    }
+
+    public static func usageFetcherStart(home: String, lockWaitSecs: UInt64 = 2) throws -> String {
+        struct Req: Encodable {
+            let home: String
+            let lockWaitSecs: UInt64
+        }
+        let box: FetcherIDBox = try callJSON(
+            Req(home: home, lockWaitSecs: lockWaitSecs),
+            claudock_usage_fetcher_start_json
+        )
+        return box.fetcherId
+    }
+
+    public static func usageFetcherFinish(fetcherID: String) throws {
+        let ptr = fetcherID.withCString { claudock_usage_fetcher_finish_json($0) }
+        let _: Bool = try decodeEnvelope(ptr)
+    }
+
+    public static func readAccount(
+        profile: KernelProfile,
+        home: String,
+        fetcherID: String? = nil,
+        renew: Bool = true,
+        maxAgeSecs: UInt64 = 0,
+        lockWaitSecs: UInt64 = 2
+    ) throws -> KernelAccountReading {
+        struct Req: Encodable {
+            let home: String
+            let profile: KernelProfile
+            let fetcherId: String?
+            let renew: Bool
+            let maxAgeSecs: UInt64
+            let lockWaitSecs: UInt64
+        }
+        return try callJSON(
+            Req(
+                home: home,
+                profile: profile,
+                fetcherId: fetcherID,
+                renew: renew,
+                maxAgeSecs: maxAgeSecs,
+                lockWaitSecs: lockWaitSecs
+            ),
+            claudock_read_account_json
+        )
+    }
+
+    public static func credentialDetails(
+        profile: KernelProfile,
+        home: String,
+        includePlan: Bool = true
+    ) throws -> KernelCredentialDetails {
+        struct Req: Encodable {
+            let home: String
+            let profile: KernelProfile
+            let includePlan: Bool
+        }
+        return try callJSON(
+            Req(home: home, profile: profile, includePlan: includePlan),
+            claudock_credential_details_json
+        )
+    }
+
+    // MARK: Session Analytics
+
+    public static func analyticsDefaultCachePath(home: String) throws -> String {
+        let ptr = home.withCString { claudock_analytics_default_cache_path_json($0) }
+        return try decodeEnvelope(ptr)
+    }
+
+    public static func analyticsCacheRelease(cacheID: String) throws {
+        let ptr = cacheID.withCString { claudock_analytics_cache_release_json($0) }
+        let _: Bool = try decodeEnvelope(ptr)
+    }
+
+    public static func scanAnalytics(
+        home: String,
+        profiles: [KernelProfile],
+        since: Date,
+        now: Date = Date(),
+        cacheID: String? = nil,
+        cachePath: String? = nil,
+        useCache: Bool? = nil,
+        writeIntervalSecs: UInt64 = 0,
+        tzOffsetSecs: Int32? = nil
+    ) throws -> KernelAnalyticsResult {
+        struct Req: Encodable {
+            let home: String
+            let profiles: [KernelProfile]
+            let sinceUnixMs: Int64
+            let nowUnixMs: Int64
+            let cacheId: String?
+            let cachePath: String?
+            let useCache: Bool?
+            let writeIntervalSecs: UInt64
+            let tzOffsetSecs: Int32?
+        }
+        let sinceMs = Int64((since.timeIntervalSince1970 * 1000.0).rounded())
+        let nowMs = Int64((now.timeIntervalSince1970 * 1000.0).rounded())
+        return try callJSON(
+            Req(
+                home: home,
+                profiles: profiles,
+                sinceUnixMs: sinceMs,
+                nowUnixMs: nowMs,
+                cacheId: cacheID,
+                cachePath: cachePath,
+                useCache: useCache,
+                writeIntervalSecs: writeIntervalSecs,
+                tzOffsetSecs: tzOffsetSecs
+            ),
+            claudock_scan_analytics_json
+        )
     }
 
     // MARK: Profile Mutations
@@ -519,6 +677,30 @@ public enum ClaudockKernel {
     ) throws -> KernelMintTokenDeleteResult {
         struct Req: Encodable { let home: String; let profile: KernelProfile }
         return try callJSON(Req(home: home, profile: profile), claudock_mint_token_delete_json)
+    }
+
+    public static func mintTokenFlowStart(
+        profile: KernelProfile,
+        home: String
+    ) throws -> KernelMintTokenFlowStart {
+        struct Req: Encodable { let home: String; let profile: KernelProfile }
+        return try callJSON(Req(home: home, profile: profile), claudock_mint_token_flow_start_json)
+    }
+
+    public static func mintTokenFlowFinish(
+        flowID: String,
+        pastedCode: String,
+        home: String
+    ) throws -> KernelMintTokenFlowResult {
+        struct Req: Encodable {
+            let home: String
+            let flowId: String
+            let pastedCode: String
+        }
+        return try callJSON(
+            Req(home: home, flowId: flowID, pastedCode: pastedCode),
+            claudock_mint_token_flow_finish_json
+        )
     }
 
     public static func lookupProfileKeychainItems(

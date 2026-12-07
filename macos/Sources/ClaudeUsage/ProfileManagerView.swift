@@ -124,6 +124,10 @@ struct ProfileManagerView: View {
                         Toggle("Enable claudock in zsh", isOn: Binding(get: { shellEnabled }, set: { updateShell(enabled: $0) }))
                             .disabled(actionsUnavailable || !shellStatusKnown)
                         Spacer()
+                        Button("Sync shared settings") { syncSharedProfiles() }
+                            .disabled(actionsUnavailable)
+                            .accessibilityIdentifier("syncSharedSettingsButton")
+                            .help("Sync shared conversations, memory, settings, MCP config, and MCP OAuth tokens across all Claude profiles while keeping each Claude login separate")
                         Button("Import zsh profiles") { importProfiles() }.disabled(actionsUnavailable)
                     }
                     Text(shellExplanation)
@@ -463,6 +467,33 @@ struct ProfileManagerView: View {
                 store.refresh()
             } catch { failure = error.localizedDescription }
             busy = false
+        }
+    }
+    private func syncSharedProfiles() {
+        guard !actionsUnavailable else { return }
+        busy = true; failure = nil; notice = nil
+        Task {
+            defer { busy = false }
+            do {
+                let report = try await Task.detached(priority: .userInitiated) {
+                    try ProfileManager.syncSharedProfiles()
+                }.value
+                var parts = [
+                    "Synced \(report.profilesScanned) Claude profile\(report.profilesScanned == 1 ? "" : "s"):",
+                    "\(report.linksCreated) link\(report.linksCreated == 1 ? "" : "s")",
+                    "\(report.claudeJsonUpdated) .claude.json",
+                    "\(report.mcpOAuthUpdated) MCP OAuth",
+                ]
+                if report.backupsCreated > 0 {
+                    parts.append("\(report.backupsCreated) backup\(report.backupsCreated == 1 ? "" : "s")")
+                }
+                var message = parts.joined(separator: " · ")
+                if !report.warnings.isEmpty {
+                    message += " (\(report.warnings.count) warning\(report.warnings.count == 1 ? "" : "s"))"
+                }
+                notice = message
+                store.refresh()
+            } catch { failure = error.localizedDescription }
         }
     }
 }

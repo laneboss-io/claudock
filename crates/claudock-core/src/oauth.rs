@@ -1024,6 +1024,7 @@ pub struct OAuthRefreshResult {
     pub refresh_token: String,
     pub expires_at: DateTime<Utc>,
     pub refresh_token_expires_at: Option<DateTime<Utc>>,
+    pub clear_refresh_token_expires_at: bool,
     pub scopes: Vec<String>,
 }
 
@@ -1034,6 +1035,10 @@ impl std::fmt::Debug for OAuthRefreshResult {
             .field("refresh_token", &"<redacted>")
             .field("expires_at", &self.expires_at)
             .field("refresh_token_expires_at", &self.refresh_token_expires_at)
+            .field(
+                "clear_refresh_token_expires_at",
+                &self.clear_refresh_token_expires_at,
+            )
             .field("scopes", &self.scopes)
             .finish()
     }
@@ -1093,14 +1098,30 @@ impl OAuthRefreshResult {
             previous.scopes.clone()
         };
 
-        let refresh_expiry = match object.get("refresh_token_expires_in") {
-            Some(Value::Null) | None => previous.refresh_token_expires_at,
+        let rotated_refresh_token = object.contains_key("refresh_token")
+            && previous.refresh_token.as_deref() != Some(refresh.as_str());
+
+        let (refresh_expiry, clear_refresh_expiry) = match object.get("refresh_token_expires_in") {
+            Some(Value::Null) | None => {
+                if rotated_refresh_token
+                    && previous
+                        .refresh_token_expires_at
+                        .is_some_and(|at| at <= now)
+                {
+                    (None, true)
+                } else {
+                    (previous.refresh_token_expires_at, false)
+                }
+            }
             Some(val) => {
                 let secs = val
                     .as_f64()
                     .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 315_360_000.0)
                     .ok_or(MonitorError::RefreshFailed)?;
-                Some(now + Duration::milliseconds((secs * 1000.0).round() as i64))
+                (
+                    Some(now + Duration::milliseconds((secs * 1000.0).round() as i64)),
+                    false,
+                )
             }
         };
 
@@ -1109,6 +1130,7 @@ impl OAuthRefreshResult {
             refresh_token: refresh,
             expires_at: now + Duration::milliseconds((expires_in * 1000.0).round() as i64),
             refresh_token_expires_at: refresh_expiry,
+            clear_refresh_token_expires_at: clear_refresh_expiry,
             scopes,
         })
     }
@@ -1145,6 +1167,8 @@ impl OAuthRefreshResult {
                 "refreshTokenExpiresAt".to_owned(),
                 Value::from(at.timestamp_millis()),
             );
+        } else if self.clear_refresh_token_expires_at {
+            oauth.remove("refreshTokenExpiresAt");
         }
         let serialized = serde_json::to_string(&Value::Object(root))?;
         Ok(escape_json_ascii_utf16(&serialized))
@@ -1542,11 +1566,6 @@ impl CredentialRefresher {
             if current.refresh_token.is_none() {
                 return Err(MonitorError::LoginRequired);
             }
-            if let Some(expiry) = current.refresh_token_expires_at
-                && expiry <= (self.deps.now)()
-            {
-                return Err(MonitorError::LoginRequired);
-            }
             OAuthRefresh::validate_request(&current)?;
 
             // Preflight write check under `.storage-write.lock` (never held across HTTP).
@@ -1824,6 +1843,169 @@ mod tests {
         let renewed = refresher.refresh(&profile, &prev).unwrap();
         assert_eq!(renewed.access_token, "new-a");
         assert_eq!(renewed.refresh_token.as_deref(), Some("new-r"));
+        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn past_local_refresh_expiry_still_attempts_exchange_and_clears_stale_timestamp_on_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let cred_path = dir.path().join(".credentials.json");
+        let now_ts = 1_800_000_000i64;
+        let past_ms = (now_ts - 86_400) * 1000;
+        let seed = serde_json::to_vec(&serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "old-access",
+                "refreshToken": "old-refresh",
+                "expiresAt": past_ms,
+                "refreshTokenExpiresAt": past_ms,
+                "scopes": ["user:profile"]
+            }
+        }))
+        .unwrap();
+        fs::write(&cred_path, &seed).unwrap();
+        let profile = Profile::new("claude-stale-rt", dir.path().to_string_lossy());
+        let prev = Credentials::parse(&seed).unwrap();
+
+        let stored_data = Arc::new(Mutex::new(seed));
+        let exchanges = Arc::new(AtomicUsize::new(0));
+        let read_data = Arc::clone(&stored_data);
+        let write_data = Arc::clone(&stored_data);
+        let ex_count = Arc::clone(&exchanges);
+        let path_clone = cred_path.clone();
+
+        let refresher = CredentialRefresher::with_dependencies(RefreshDependencies {
+            read: Arc::new(move |p| {
+                let bytes = read_data.lock().unwrap().clone();
+                Ok(StoredCredentials {
+                    profile: p.clone(),
+                    data: bytes,
+                    source: CredentialSource::PlaintextFile {
+                        path: path_clone.clone(),
+                        device: 1,
+                        inode: 1,
+                    },
+                })
+            }),
+            write: Arc::new(move |bytes, _| {
+                *write_data.lock().unwrap() = bytes.to_vec();
+                Ok(())
+            }),
+            exchange: Arc::new(move |creds| {
+                ex_count.fetch_add(1, Ordering::SeqCst);
+                OAuthRefreshResult::parse(
+                    br#"{"access_token":"fresh-access","refresh_token":"rotated-refresh","expires_in":3600,"scope":"user:profile"}"#,
+                    creds,
+                    DateTime::from_timestamp(now_ts, 0).unwrap(),
+                )
+            }),
+            now: Arc::new(move || DateTime::from_timestamp(now_ts, 0).unwrap()),
+        });
+
+        let renewed = refresher.refresh(&profile, &prev).unwrap();
+        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+        assert_eq!(renewed.access_token, "fresh-access");
+        assert_eq!(renewed.refresh_token.as_deref(), Some("rotated-refresh"));
+        assert_eq!(renewed.refresh_token_expires_at, None);
+
+        let saved_doc: Value = serde_json::from_slice(&stored_data.lock().unwrap()).unwrap();
+        assert!(
+            saved_doc["claudeAiOauth"]
+                .get("refreshTokenExpiresAt")
+                .is_none(),
+            "stale past refreshTokenExpiresAt must be removed when server rotates refresh_token without refresh_token_expires_in"
+        );
+
+        // If previous refreshTokenExpiresAt is in the future, omitting refresh_token_expires_in preserves it.
+        let future_ms = (now_ts + 86_400) * 1000;
+        let future_seed = serde_json::to_vec(&serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "old-a",
+                "refreshToken": "old-r",
+                "expiresAt": past_ms,
+                "refreshTokenExpiresAt": future_ms,
+                "scopes": ["user:profile"]
+            }
+        }))
+        .unwrap();
+        let future_prev = Credentials::parse(&future_seed).unwrap();
+        let res_keep = OAuthRefreshResult::parse(
+            br#"{"access_token":"new-a","refresh_token":"new-r","expires_in":3600,"scope":"user:profile"}"#,
+            &future_prev,
+            DateTime::from_timestamp(now_ts, 0).unwrap(),
+        )
+        .unwrap();
+        let merged_keep: Value =
+            serde_json::from_slice(&res_keep.merging_into(&future_seed).unwrap()).unwrap();
+        assert_eq!(
+            merged_keep["claudeAiOauth"]["refreshTokenExpiresAt"],
+            future_ms
+        );
+    }
+
+    #[test]
+    fn server_invalid_grant_returns_login_required_and_caches_per_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let cred_path = dir.path().join(".credentials.json");
+        let now_ts = 1_800_000_000i64;
+        let past_ms = (now_ts - 3_600) * 1000;
+        let seed = serde_json::to_vec(&serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "dead-access",
+                "refreshToken": "dead-refresh",
+                "expiresAt": past_ms,
+                "refreshTokenExpiresAt": past_ms,
+                "scopes": ["user:profile"]
+            }
+        }))
+        .unwrap();
+        fs::write(&cred_path, &seed).unwrap();
+        let profile = Profile::new("claude-dead-rt", dir.path().to_string_lossy());
+        let prev = Credentials::parse(&seed).unwrap();
+
+        let exchanges = Arc::new(AtomicUsize::new(0));
+        let ex_count = Arc::clone(&exchanges);
+        let seed_c = seed.clone();
+        let path_clone = cred_path.clone();
+
+        let refresher = CredentialRefresher::with_dependencies(RefreshDependencies {
+            read: Arc::new(move |p| {
+                Ok(StoredCredentials {
+                    profile: p.clone(),
+                    data: seed_c.clone(),
+                    source: CredentialSource::PlaintextFile {
+                        path: path_clone.clone(),
+                        device: 1,
+                        inode: 1,
+                    },
+                })
+            }),
+            write: Arc::new(|_, _| Ok(())),
+            exchange: Arc::new(move |creds| {
+                ex_count.fetch_add(1, Ordering::SeqCst);
+                OAuthRefresh::interpret_response(
+                    400,
+                    br#"{"error":"invalid_grant","error_description":"Refresh token revoked"}"#,
+                    None,
+                    creds,
+                    DateTime::from_timestamp(now_ts, 0).unwrap(),
+                )
+            }),
+            now: Arc::new(move || DateTime::from_timestamp(now_ts, 0).unwrap()),
+        });
+
+        assert_eq!(
+            refresher.refresh(&profile, &prev),
+            Err(MonitorError::LoginRequired)
+        );
+        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+
+        // Second attempt for the exact same token pair must return cached LoginRequired with ZERO POSTs!
+        assert_eq!(
+            refresher.refresh(&profile, &prev),
+            Err(MonitorError::LoginRequired)
+        );
         assert_eq!(exchanges.load(Ordering::SeqCst), 1);
     }
 }

@@ -2,9 +2,10 @@
 
 use chrono::DateTime;
 use claudock_core::credentials::{KEYCHAIN_WRITE_LIMIT, KeychainWriteTier};
+use claudock_core::profile::shared_state::sync_mcp_oauth_with;
 use claudock_core::{
     CredentialRefresher, CredentialStore, MonitorError, OAuthRefreshResult, Profile,
-    RefreshDependencies, StoredCredentials,
+    RefreshDependencies, SharedWorkspaceSyncReport, StoredCredentials,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -500,4 +501,184 @@ fn oversized_invalid_and_bad_selectors_are_rejected_without_touching_item() {
     let mut expected = record.data.clone();
     expected.push(b'\n');
     assert_eq!(kc.printed_value().0, expected);
+}
+
+#[test]
+fn mcp_oauth_sync_on_isolated_keychain_preserves_ref_acl_ascii_and_claude_login() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let dir_a = root.path().join("acct-alpha");
+    let dir_b = root.path().join("acct-beta");
+    for d in [&dir_a, &dir_b] {
+        fs::create_dir_all(d).expect("create config dir");
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+    }
+    let prof_a = Profile::new("claude-alpha", dir_a.to_string_lossy().into_owned());
+    let prof_b = Profile::new("claude-beta", dir_b.to_string_lossy().into_owned());
+    let svc_a = CredentialStore::service_name(&prof_a);
+    let svc_b = CredentialStore::service_name(&prof_b);
+    let account = std::env::var("USER").expect("USER env");
+    let password = Uuid::new_v4().to_string();
+    let kc_path = root.path().join("mcp-sync.keychain-db");
+    let kc_str = kc_path.to_str().unwrap().to_owned();
+
+    struct CleanupKeychain(PathBuf);
+    impl Drop for CleanupKeychain {
+        fn drop(&mut self) {
+            let _ = Command::new("/usr/bin/security")
+                .args(["delete-keychain"])
+                .arg(&self.0)
+                .output();
+        }
+    }
+    let _cleanup = CleanupKeychain(kc_path.clone());
+
+    let run_sec = |args: &[&str]| -> (Vec<u8>, i32) {
+        let out = Command::new("/usr/bin/security")
+            .args(args)
+            .output()
+            .expect("spawn /usr/bin/security");
+        (out.stdout, out.status.code().unwrap_or(-1))
+    };
+
+    assert_eq!(run_sec(&["create-keychain", "-p", &password, &kc_str]).1, 0);
+    assert_eq!(run_sec(&["unlock-keychain", "-p", &password, &kc_str]).1, 0);
+
+    let seed_a = serde_json::to_vec(&json!({
+        "claudeAiOauth": {
+            "accessToken": "fixture-login-token-A",
+            "refreshToken": "fixture-login-refresh-A",
+            "expiresAt": 1_800_000_000_000i64,
+            "scopes": ["user:profile"]
+        },
+        "mcpOAuth": {
+            "srv1": {"accessToken": "mcp-srv1-tok", "expiresAt": 2000, "note": "採樣🌿"},
+            "srv2": {"accessToken": "mcp-srv2-old", "expiresAt": 1000}
+        },
+        "mcpOAuthClientConfig": {
+            "srv1": {"clientId": "cid-1"},
+            "srv2": {"clientId": "cid-2-old"}
+        }
+    }))
+    .unwrap();
+    let seed_b = serde_json::to_vec(&json!({
+        "claudeAiOauth": {
+            "accessToken": "fixture-login-token-B",
+            "refreshToken": "fixture-login-refresh-B",
+            "expiresAt": 1_800_000_000_000i64,
+            "scopes": ["user:profile"]
+        },
+        "mcpOAuth": {
+            "srv2": {"accessToken": "mcp-srv2-new", "expiresAt": 5000},
+            "srv3": {"accessToken": "mcp-srv3-tok", "expiresAt": 3000}
+        },
+        "mcpOAuthClientConfig": {
+            "srv2": {"clientId": "cid-2-new"},
+            "srv3": {"clientId": "cid-3"}
+        }
+    }))
+    .unwrap();
+
+    for (svc, seed) in [(&svc_a, &seed_a), (&svc_b, &seed_b)] {
+        let hex = hex_encode(seed);
+        assert_eq!(
+            run_sec(&[
+                "add-generic-password",
+                "-a",
+                &account,
+                "-s",
+                svc,
+                "-X",
+                &hex,
+                &kc_str,
+            ])
+            .1,
+            0
+        );
+    }
+
+    let ref_a_before =
+        CredentialStore::existing_keychain_identity(&svc_a, &account, Some(&kc_path)).unwrap();
+    let ref_b_before =
+        CredentialStore::existing_keychain_identity(&svc_b, &account, Some(&kc_path)).unwrap();
+    let acl_before = String::from_utf8(run_sec(&["dump-keychain", "-a", &kc_str]).0).unwrap();
+
+    let profiles = vec![prof_a.clone(), prof_b.clone()];
+    let mut report = SharedWorkspaceSyncReport::default();
+    sync_mcp_oauth_with(
+        &profiles,
+        None,
+        false,
+        |p| CredentialStore::read_stored_keychain(p, &account, Some(&kc_path)),
+        CredentialStore::write_stored,
+        &mut report,
+    );
+
+    assert_eq!(report.mcp_oauth_updated, 2);
+    assert_eq!(report.mcp_oauth_servers, vec!["srv1", "srv2", "srv3"]);
+    assert!(report.warnings.is_empty(), "warnings={:?}", report.warnings);
+
+    // Persistent refs & ACLs MUST remain identical (XARA-safe `/usr/bin/security` write).
+    assert_eq!(
+        CredentialStore::existing_keychain_identity(&svc_a, &account, Some(&kc_path)).unwrap(),
+        ref_a_before
+    );
+    assert_eq!(
+        CredentialStore::existing_keychain_identity(&svc_b, &account, Some(&kc_path)).unwrap(),
+        ref_b_before
+    );
+    let acl_after = String::from_utf8(run_sec(&["dump-keychain", "-a", &kc_str]).0).unwrap();
+    assert_eq!(acl_after, acl_before);
+
+    // Verify `/usr/bin/security -w` prints pure ASCII JSON (never hex) with unicode escaped,
+    // claudeAiOauth untouched per profile, and merged mcpOAuth + mcpOAuthClientConfig identical!
+    for (svc, expected_login, expected_refresh) in [
+        (&svc_a, "fixture-login-token-A", "fixture-login-refresh-A"),
+        (&svc_b, "fixture-login-token-B", "fixture-login-refresh-B"),
+    ] {
+        let (printed, status) = run_sec(&[
+            "find-generic-password",
+            "-a",
+            &account,
+            "-s",
+            svc,
+            "-w",
+            &kc_str,
+        ]);
+        assert_eq!(status, 0);
+        assert_eq!(printed.last().copied(), Some(b'\n'));
+        let json_bytes = &printed[..printed.len() - 1];
+        assert!(
+            json_bytes.iter().all(|&b| (0x20..=0x7E).contains(&b)),
+            "security -w must print pure printable ASCII JSON, never hex"
+        );
+        let text = std::str::from_utf8(json_bytes).unwrap();
+        assert!(text.contains(r"\u63a1\u6a23\ud83c\udf3f"));
+
+        let parsed: Value = serde_json::from_slice(json_bytes).unwrap();
+        assert_eq!(parsed["claudeAiOauth"]["accessToken"], expected_login);
+        assert_eq!(parsed["claudeAiOauth"]["refreshToken"], expected_refresh);
+        assert_eq!(parsed["mcpOAuth"]["srv1"]["expiresAt"], 2000);
+        assert_eq!(parsed["mcpOAuth"]["srv1"]["note"], "採樣🌿");
+        assert_eq!(parsed["mcpOAuth"]["srv2"]["accessToken"], "mcp-srv2-new");
+        assert_eq!(parsed["mcpOAuth"]["srv2"]["expiresAt"], 5000);
+        assert_eq!(parsed["mcpOAuth"]["srv3"]["expiresAt"], 3000);
+        assert_eq!(parsed["mcpOAuthClientConfig"]["srv1"]["clientId"], "cid-1");
+        assert_eq!(
+            parsed["mcpOAuthClientConfig"]["srv2"]["clientId"],
+            "cid-2-new"
+        );
+        assert_eq!(parsed["mcpOAuthClientConfig"]["srv3"]["clientId"], "cid-3");
+    }
+
+    // Second sync is idempotent (0 writes).
+    let mut second = SharedWorkspaceSyncReport::default();
+    sync_mcp_oauth_with(
+        &profiles,
+        None,
+        false,
+        |p| CredentialStore::read_stored_keychain(p, &account, Some(&kc_path)),
+        CredentialStore::write_stored,
+        &mut second,
+    );
+    assert_eq!(second.mcp_oauth_updated, 0);
 }

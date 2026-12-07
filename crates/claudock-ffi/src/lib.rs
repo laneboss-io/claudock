@@ -7,8 +7,9 @@ use claudock_core::{
     EndpointKeyStore, InferenceTokenPolicy, InferenceTokenPolicyError, LaunchCommand,
     ManagementError, MintTokenError, MintTokenFlow, MintTokenStatus, MintTokenStore, MonitorError,
     Profile, ProfileAuthKind, ProfileKeychainItems, ProfileManager, ProfileStore, SessionAnalytics,
-    SessionAnalyticsCache, ShellIntegration, ShellIntegrationError, UsageCache, UsageCacheContents,
-    UsageClient, UsageFetcher, UsageReading, UsageResult, VertexConfiguration,
+    SessionAnalyticsCache, SharedProfileWorkspace, SharedWorkspaceSyncOptions, ShellIntegration,
+    ShellIntegrationError, UsageCache, UsageCacheContents, UsageClient, UsageFetcher, UsageReading,
+    UsageResult, VertexConfiguration,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -961,6 +962,38 @@ pub unsafe extern "C" fn claudock_profile_import_shell_json(home: *const c_char)
     })
 }
 
+#[derive(Debug, Deserialize)]
+struct SyncSharedProfilesRequest {
+    home: String,
+    #[serde(default, rename = "dryRun", alias = "dry_run")]
+    dry_run: bool,
+    #[serde(
+        default = "default_true",
+        rename = "syncMcpOAuth",
+        alias = "sync_mcp_oauth"
+    )]
+    sync_mcp_oauth: bool,
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_sync_shared_profiles_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    run_envelope(|| {
+        let req: SyncSharedProfilesRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let options = SharedWorkspaceSyncOptions {
+            dry_run: req.dry_run,
+            sync_mcp_oauth: req.sync_mcp_oauth,
+            backup_dir: None,
+        };
+        let report = SharedProfileWorkspace::sync_all(&req.home, &options).map_err(monitor_err)?;
+        serde_json::to_value(report).map_err(json_err)
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Secrets & Keychain Inventory FFI Exports
 // ---------------------------------------------------------------------------
@@ -1718,5 +1751,56 @@ mod tests {
         let fid_c = CString::new(fid).unwrap();
         let fin = unsafe { take_json(claudock_usage_fetcher_finish_json(fid_c.as_ptr())) };
         assert_eq!(fin["ok"], true);
+    }
+
+    #[test]
+    fn ffi_sync_shared_profiles_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_str().unwrap();
+
+        let add_a = CString::new(json!({"home": home, "name": "alpha"}).to_string()).unwrap();
+        let prof_a = unsafe { take_json(claudock_profile_add_json(add_a.as_ptr())) };
+        let add_b = CString::new(json!({"home": home, "name": "beta"}).to_string()).unwrap();
+        let prof_b = unsafe { take_json(claudock_profile_add_json(add_b.as_ptr())) };
+
+        let dir_a = PathBuf::from(prof_a["ok"]["configDirectory"].as_str().unwrap());
+        let dir_b = PathBuf::from(prof_b["ok"]["configDirectory"].as_str().unwrap());
+        std::fs::write(
+            dir_a.join(".claude.json"),
+            json!({
+                "oauthAccount": {"emailAddress": "a@fixture.test"},
+                "theme": "dark",
+                "mcpServers": {"srv": {"command": "npx"}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir_b.join(".claude.json"),
+            json!({"oauthAccount": {"emailAddress": "b@fixture.test"}}).to_string(),
+        )
+        .unwrap();
+
+        let dry_req =
+            CString::new(json!({"home": home, "dryRun": true, "syncMcpOAuth": false}).to_string())
+                .unwrap();
+        let dry_res = unsafe { take_json(claudock_sync_shared_profiles_json(dry_req.as_ptr())) };
+        assert_eq!(dry_res["ok"]["dryRun"], true);
+        assert_eq!(dry_res["ok"]["profilesScanned"], 3);
+        assert!(dry_res["ok"]["claudeJsonUpdated"].as_u64().unwrap() >= 2);
+
+        let live_req =
+            CString::new(json!({"home": home, "dryRun": false, "syncMcpOAuth": false}).to_string())
+                .unwrap();
+        let live_res = unsafe { take_json(claudock_sync_shared_profiles_json(live_req.as_ptr())) };
+        assert_eq!(live_res["ok"]["dryRun"], false);
+        assert_eq!(live_res["ok"]["profilesScanned"], 3);
+        assert!(live_res["ok"]["claudeJsonUpdated"].as_u64().unwrap() >= 2);
+
+        let b_after: Value =
+            serde_json::from_slice(&std::fs::read(dir_b.join(".claude.json")).unwrap()).unwrap();
+        assert_eq!(b_after["oauthAccount"]["emailAddress"], "b@fixture.test");
+        assert_eq!(b_after["theme"], "dark");
+        assert_eq!(b_after["mcpServers"]["srv"]["command"], "npx");
     }
 }

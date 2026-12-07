@@ -50,7 +50,6 @@ impl CliSandbox {
         }
     }
 
-    #[cfg(feature = "test-endpoints")]
     fn write_credentials_store(&self, items: &Value) {
         let doc = json!({
             "version": 1,
@@ -2270,4 +2269,274 @@ fn blackbox_profile_swap_e2e() {
 
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = server.join();
+}
+
+#[test]
+fn blackbox_profile_sync_and_pre_launch_universal_sharing() {
+    let sb = CliSandbox::new();
+    fs::set_permissions(sb.home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let work = sb.home.path().join("workspace");
+    fs::create_dir_all(&work).unwrap();
+    let fake_bin = install_fake_vendors(sb.home.path());
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin.display());
+    let record_file = sb.home.path().join("sync-launch-record.json");
+    let record_str = record_file.to_string_lossy().into_owned();
+
+    // Create two managed Claude profiles (alpha, beta), one imported Claude profile (legacy),
+    // and one Codex profile (ops).
+    assert_eq!(
+        sb.run(&["profile", "add", "alpha"], &[]).status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        sb.run(&["profile", "add", "beta"], &[]).status.code(),
+        Some(0)
+    );
+    let legacy_dir = make_account_dir(sb.home.path(), "legacy-claude");
+    assert_eq!(
+        sb.run(
+            &["profile", "add", "legacy", "--directory", &legacy_dir],
+            &[]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        sb.run(&["profile", "add", "ops", "--codex"], &[])
+            .status
+            .code(),
+        Some(0)
+    );
+
+    let alpha_dir = profile_entry(&sb, "claude-alpha")["configDirectory"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let beta_dir = profile_entry(&sb, "claude-beta")["configDirectory"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Seed distinct login credentials + MCP OAuth in FileStore for alpha & beta.
+    let alpha_svc = claudock_core::profile::service_name("claude-alpha", &alpha_dir);
+    let beta_svc = claudock_core::profile::service_name("claude-beta", &beta_dir);
+    let secret_login_a = "fixture-secret-claude-login-ALPHA";
+    let secret_login_b = "fixture-secret-claude-login-BETA";
+    let secret_mcp_1 = "fixture-secret-mcp-token-SRV1";
+    let secret_mcp_2_new = "fixture-secret-mcp-token-SRV2-NEW";
+    sb.write_credentials_store(&json!({
+        alpha_svc.clone(): json!({
+            "claudeAiOauth": {
+                "accessToken": secret_login_a,
+                "refreshToken": "fixture-refresh-a",
+                "expiresAt": 4_100_000_000_000i64,
+                "scopes": ["user:profile"]
+            },
+            "mcpOAuth": {
+                "srv1": {"accessToken": secret_mcp_1, "expiresAt": 2000},
+                "srv2": {"accessToken": "old-srv2", "expiresAt": 1000}
+            }
+        }).to_string(),
+        beta_svc.clone(): json!({
+            "claudeAiOauth": {
+                "accessToken": secret_login_b,
+                "refreshToken": "fixture-refresh-b",
+                "expiresAt": 4_100_000_000_000i64,
+                "scopes": ["user:profile"]
+            },
+            "mcpOAuth": {
+                "srv2": {"accessToken": secret_mcp_2_new, "expiresAt": 5000},
+                "srv3": {"accessToken": "fixture-secret-mcp-token-SRV3", "expiresAt": 3000}
+            }
+        }).to_string(),
+    }));
+
+    // Seed local files & .claude.json with distinct oauthAccount + shared MCP servers.
+    fs::create_dir_all(Path::new(&legacy_dir).join("plans")).unwrap();
+    fs::write(
+        Path::new(&legacy_dir).join("plans/from-legacy.md"),
+        "plan\n",
+    )
+    .unwrap();
+    fs::write(
+        Path::new(&alpha_dir).join(".claude.json"),
+        serde_json::to_vec_pretty(&json!({
+            "oauthAccount": {"emailAddress": "alpha@fixture.test"},
+            "theme": "dark",
+            "mcpServers": {
+                "linear": {"command": "npx", "args": ["linear-mcp"]}
+            },
+            "projects": {
+                "/repo/x": {
+                    "hasTrustDialogAccepted": true,
+                    "allowedTools": ["Read"],
+                    "lastCost": 2.5
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        Path::new(&beta_dir).join(".claude.json"),
+        serde_json::to_vec_pretty(&json!({
+            "oauthAccount": {"emailAddress": "beta@fixture.test"},
+            "mcpServers": {
+                "github": {"command": "npx", "args": ["github-mcp"]}
+            },
+            "projects": {
+                "/repo/x": {
+                    "allowedTools": ["Bash"],
+                    "lastCost": 8.0
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. `profile sync --dry-run --json` reports exact planned changes, prints ZERO secrets, and mutates nothing.
+    let dry = sb.run(&["profile", "sync", "--dry-run", "--json"], &[]);
+    assert_eq!(
+        dry.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_stdout = String::from_utf8(dry.stdout).unwrap();
+    let dry_stderr = String::from_utf8(dry.stderr).unwrap();
+    for secret in [
+        secret_login_a,
+        secret_login_b,
+        secret_mcp_1,
+        secret_mcp_2_new,
+    ] {
+        assert!(!dry_stdout.contains(secret) && !dry_stderr.contains(secret));
+    }
+    let dry_json: Value = serde_json::from_str(&dry_stdout).unwrap();
+    assert_eq!(dry_json["dryRun"], true);
+    assert_eq!(dry_json["profilesScanned"], 4); // default + alpha + beta + legacy (NOT ops codex)
+    assert!(dry_json["linksCreated"].as_u64().unwrap() > 0);
+    assert!(dry_json["claudeJsonUpdated"].as_u64().unwrap() >= 3);
+    assert_eq!(dry_json["mcpOAuthUpdated"], 2);
+    assert!(
+        !Path::new(&legacy_dir).join("plans").is_symlink(),
+        "dry-run must not modify filesystem"
+    );
+
+    // 2. `profile sync --no-mcp-oauth` syncs workspace + .claude.json while leaving mcpOAuth untouched!
+    let no_oauth = sb.run(&["profile", "sync", "--no-mcp-oauth", "--json"], &[]);
+    assert_eq!(no_oauth.status.code(), Some(0));
+    let no_oauth_json: Value = serde_json::from_slice(&no_oauth.stdout).unwrap();
+    assert_eq!(no_oauth_json["mcpOAuthUpdated"], 0);
+    assert!(Path::new(&legacy_dir).join("plans").is_symlink());
+    assert!(
+        sb.home
+            .path()
+            .join(".claude/plans/from-legacy.md")
+            .is_file()
+    );
+    // Verify mcpOAuth was NOT touched yet.
+    let store_before: Value =
+        serde_json::from_slice(&fs::read(&sb.cred_store_path).unwrap()).unwrap();
+    let alpha_doc_before: Value =
+        serde_json::from_str(store_before["items"][&alpha_svc].as_str().unwrap()).unwrap();
+    assert!(alpha_doc_before["mcpOAuth"].get("srv3").is_none());
+
+    // 3. Full `profile sync` merges mcpOAuth while keeping claudeAiOauth isolated and printing zero secrets!
+    let full = sb.run(&["profile", "sync"], &[]);
+    assert_eq!(full.status.code(), Some(0));
+    let full_out = String::from_utf8(full.stdout).unwrap();
+    let full_err = String::from_utf8(full.stderr).unwrap();
+    for secret in [
+        secret_login_a,
+        secret_login_b,
+        secret_mcp_1,
+        secret_mcp_2_new,
+    ] {
+        assert!(!full_out.contains(secret) && !full_err.contains(secret));
+    }
+    assert!(full_out.contains("Synced 4 Claude profile(s):"));
+    assert!(full_out.contains("2 MCP OAuth store(s) updated"));
+
+    let store_after: Value =
+        serde_json::from_slice(&fs::read(&sb.cred_store_path).unwrap()).unwrap();
+    let alpha_doc: Value =
+        serde_json::from_str(store_after["items"][&alpha_svc].as_str().unwrap()).unwrap();
+    let beta_doc: Value =
+        serde_json::from_str(store_after["items"][&beta_svc].as_str().unwrap()).unwrap();
+    assert_eq!(alpha_doc["claudeAiOauth"]["accessToken"], secret_login_a);
+    assert_eq!(beta_doc["claudeAiOauth"]["accessToken"], secret_login_b);
+    assert_eq!(alpha_doc["mcpOAuth"]["srv2"]["expiresAt"], 5000);
+    assert_eq!(alpha_doc["mcpOAuth"]["srv3"]["expiresAt"], 3000);
+    assert_eq!(beta_doc["mcpOAuth"]["srv1"]["expiresAt"], 2000);
+    assert_eq!(beta_doc["mcpOAuth"]["srv2"]["expiresAt"], 5000);
+
+    // 4. Automatic pre-launch sync on `claudock run`:
+    //    Add a new custom memory file + a brand-new MCP server in profile A (`alpha`), then launch
+    //    profile B (`beta`) via `claudock run beta` and verify beta immediately sees BOTH while
+    //    keeping its own login token and oauthAccount!
+    fs::write(
+        Path::new(&alpha_dir).join("memory/from-alpha.md"),
+        "shared memory note\n",
+    )
+    .unwrap();
+    let mut alpha_cj: Value =
+        serde_json::from_slice(&fs::read(Path::new(&alpha_dir).join(".claude.json")).unwrap())
+            .unwrap();
+    alpha_cj["mcpServers"]["postgres"] = json!({"command": "pg-mcp"});
+    alpha_cj["editorMode"] = json!("vim");
+    fs::write(
+        Path::new(&alpha_dir).join(".claude.json"),
+        serde_json::to_vec_pretty(&alpha_cj).unwrap(),
+    )
+    .unwrap();
+    // Also add a brand-new custom top-level file in ~/.claude to verify pre-launch symlinking.
+    fs::write(sb.home.path().join(".claude/new-shared.yaml"), "ok: true\n").unwrap();
+
+    let run_beta = sb.run_in_dir(
+        &work,
+        &["run", "beta", "--", "-p", "verify"],
+        &[
+            ("PATH", path_env.as_str()),
+            ("FAKE_RECORD", record_str.as_str()),
+        ],
+        None,
+    );
+    assert_eq!(
+        run_beta.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&run_beta.stderr)
+    );
+    let rec = read_json_file(&record_file);
+    assert_eq!(rec["env"]["CLAUDE_CONFIG_DIR"], beta_dir);
+
+    // Beta now sees the new shared file, memory file, MCP server, and setting — with its own login intact!
+    assert_eq!(
+        fs::read_to_string(Path::new(&beta_dir).join("memory/from-alpha.md")).unwrap(),
+        "shared memory note\n"
+    );
+    assert_eq!(
+        fs::read_to_string(Path::new(&beta_dir).join("new-shared.yaml")).unwrap(),
+        "ok: true\n"
+    );
+    let beta_cj: Value =
+        serde_json::from_slice(&fs::read(Path::new(&beta_dir).join(".claude.json")).unwrap())
+            .unwrap();
+    assert_eq!(beta_cj["oauthAccount"]["emailAddress"], "beta@fixture.test");
+    assert_eq!(beta_cj["mcpServers"]["postgres"]["command"], "pg-mcp");
+    assert_eq!(beta_cj["mcpServers"]["linear"]["command"], "npx");
+    assert_eq!(beta_cj["mcpServers"]["github"]["command"], "npx");
+    assert_eq!(beta_cj["editorMode"], "vim");
+    assert_eq!(beta_cj["projects"]["/repo/x"]["lastCost"], 8.0);
+    assert_eq!(
+        beta_cj["projects"]["/repo/x"]["hasTrustDialogAccepted"],
+        true
+    );
+
+    // Invalid sync flag exits 2.
+    let bad = sb.run(&["profile", "sync", "--unknown"], &[]);
+    assert_eq!(bad.status.code(), Some(2));
 }

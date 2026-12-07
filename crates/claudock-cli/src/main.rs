@@ -6,9 +6,9 @@ use claudock_core::{
     EndpointKeyStore, EndpointLaunch, EndpointLaunchError, EndpointSession, EndpointSessionOutcome,
     InferenceTokenPolicy, InferenceTokenPolicyError, LaunchCommand, LaunchCredential,
     MintTokenError, MintTokenStore, MonitorError, Profile, ProfileAuthKind, ProfileKeychainItems,
-    ProfileManager, ProfileStore, ShellIntegration, SwapOptions, UsageClient, UsageFetcher,
-    UsageReading, UsageResult, VERSION, VertexConfiguration, is_control_or_format, parse_swap_args,
-    plan_swap, shell_quote,
+    ProfileManager, ProfileStore, SharedProfileWorkspace, SharedWorkspaceSyncOptions,
+    ShellIntegration, SwapOptions, UsageClient, UsageFetcher, UsageReading, UsageResult, VERSION,
+    VertexConfiguration, is_control_or_format, parse_swap_args, plan_swap, shell_quote,
 };
 use serde_json::{Value, json};
 use std::cmp::Ordering;
@@ -96,6 +96,11 @@ enum Command {
     },
     ProfileSwap {
         options: SwapOptions,
+    },
+    ProfileSync {
+        dry_run: bool,
+        json: bool,
+        no_mcp_oauth: bool,
     },
     Run {
         selector: String,
@@ -612,6 +617,53 @@ fn run(args: &[String]) -> Result<ExitCode, (u8, String)> {
             })?;
             launch_profile(&plan.target, &plan.vendor_args, false, None, false, &home)
         }
+        Command::ProfileSync {
+            dry_run,
+            json,
+            no_mcp_oauth,
+        } => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            let options = SharedWorkspaceSyncOptions {
+                dry_run,
+                sync_mcp_oauth: !no_mcp_oauth,
+                backup_dir: None,
+            };
+            let report = SharedProfileWorkspace::sync_all(&home, &options)
+                .map_err(|e| (1u8, e.to_string()))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_owned())
+                );
+            } else {
+                let verb = if dry_run {
+                    "Dry run: would sync"
+                } else {
+                    "Synced"
+                };
+                println!(
+                    "{verb} {} Claude profile(s): {} link(s) created, {} entry/entries merged, {} .claude.json updated, {} MCP OAuth store(s) updated, {} backup(s) created.",
+                    report.profiles_scanned,
+                    report.links_created,
+                    report.entries_merged,
+                    report.claude_json_updated,
+                    report.mcp_oauth_updated,
+                    report.backups_created,
+                );
+                if let Some(ref backup_dir) = report.backup_directory {
+                    println!("Backups saved in: {}", field(backup_dir));
+                }
+                if !report.mcp_oauth_servers.is_empty() {
+                    let servers: Vec<String> =
+                        report.mcp_oauth_servers.iter().map(|s| field(s)).collect();
+                    println!("Shared MCP OAuth servers: {}", servers.join(", "));
+                }
+                for warning in &report.warnings {
+                    write_error(warning);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Run {
             selector,
             claude_args,
@@ -881,8 +933,32 @@ fn parse_profile_args(args: &[String]) -> Result<Command, String> {
             let options = parse_swap_args(&args[1..]).map_err(|e| e.to_string())?;
             Ok(Command::ProfileSwap { options })
         }
+        "sync" => parse_profile_sync(&args[1..]),
         _ => Err("Unknown command or unexpected arguments.".to_owned()),
     }
+}
+
+fn parse_profile_sync(options: &[String]) -> Result<Command, String> {
+    let mut dry_run = false;
+    let mut json = false;
+    let mut no_mcp_oauth = false;
+    for opt in options {
+        match opt.as_str() {
+            "--dry-run" if !dry_run => dry_run = true,
+            "--json" if !json => json = true,
+            "--no-mcp-oauth" if !no_mcp_oauth => no_mcp_oauth = true,
+            _ => {
+                return Err(
+                    "Use: claudock profile sync [--dry-run] [--json] [--no-mcp-oauth].".to_owned(),
+                );
+            }
+        }
+    }
+    Ok(Command::ProfileSync {
+        dry_run,
+        json,
+        no_mcp_oauth,
+    })
 }
 
 fn parse_profile_add(name_raw: &str, options: &[String]) -> Result<Command, String> {
@@ -2248,6 +2324,12 @@ fn launch_profile(
         LaunchCredential::ProfileLogin | LaunchCredential::Codex => {}
     }
 
+    if !sign_in && profile.discovery_note.is_none() && !profile.is_vertex {
+        for warning in SharedProfileWorkspace::sync_for_launch(profile, home) {
+            write_error(&warning);
+        }
+    }
+
     if let Some(msg) = notice {
         let mut err = io::stderr().lock();
         let _ = writeln!(err, "{}", field(msg));
@@ -2346,6 +2428,7 @@ Usage:
   claudock profile remove NAME
   claudock profile login NAME [--console]
   claudock profile swap --from NAME (--session ID | --continue) [--cwd DIR] [--max-used PCT] [--exclude NAME]... [--prefer NAME]... [--prompt TEXT] [--dry-run] [-- CLAUDE_ARGS...]
+  claudock profile sync [--dry-run] [--json] [--no-mcp-oauth]
   claudock profile import-shell
   claudock run NAME [--allow-cross-provider-resume] [-- CLAUDE_ARGS...]
   claudock launch-bound PROFILE_ID SERVICE_NAME (run|login) [-- CLAUDE_ARGS...]

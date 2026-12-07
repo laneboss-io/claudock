@@ -1101,6 +1101,46 @@ public enum ProfileManager {
     public static func remove(profile: Profile, home: String = NSHomeDirectory()) throws {
         try ClaudockKernel.removeProfile(profile.toKernel(), home: home)
     }
+
+    public static func syncSharedProfiles(
+        home: String = NSHomeDirectory(),
+        dryRun: Bool = false,
+        syncMcpOAuth: Bool = true
+    ) throws -> SharedWorkspaceSyncReport {
+        SharedWorkspaceSyncReport(
+            kernel: try ClaudockKernel.syncSharedProfiles(
+                home: home,
+                dryRun: dryRun,
+                syncMcpOAuth: syncMcpOAuth
+            )
+        )
+    }
+}
+
+public struct SharedWorkspaceSyncReport: Equatable, Sendable {
+    public let dryRun: Bool
+    public let profilesScanned: Int
+    public let linksCreated: Int
+    public let entriesMerged: Int
+    public let backupsCreated: Int
+    public let claudeJsonUpdated: Int
+    public let mcpOAuthUpdated: Int
+    public let backupDirectory: String?
+    public let mcpOAuthServers: [String]
+    public let warnings: [String]
+
+    init(kernel: KernelSharedWorkspaceSyncReport) {
+        self.dryRun = kernel.dryRun
+        self.profilesScanned = kernel.profilesScanned
+        self.linksCreated = kernel.linksCreated
+        self.entriesMerged = kernel.entriesMerged
+        self.backupsCreated = kernel.backupsCreated
+        self.claudeJsonUpdated = kernel.claudeJsonUpdated
+        self.mcpOAuthUpdated = kernel.mcpOAuthUpdated
+        self.backupDirectory = kernel.backupDirectory
+        self.mcpOAuthServers = kernel.mcpOAuthServers
+        self.warnings = kernel.warnings
+    }
 }
 
 public enum ShellIntegration {

@@ -1,8 +1,16 @@
 pub mod discovery;
+pub mod shared_state;
 pub mod workspace;
 
 pub use discovery::ProfileDiscovery;
-pub use workspace::{PreparedWorkspace, SharedProfileWorkspace, SubscriptionConfiguration};
+pub use shared_state::{
+    SharedWorkspaceSyncOptions, SharedWorkspaceSyncReport, claude_json_path,
+    is_isolated_claude_json_key, is_isolated_project_key,
+};
+pub use workspace::{
+    CANONICAL_DIRECTORIES, PreparedWorkspace, SharedProfileWorkspace, SubscriptionConfiguration,
+    is_excluded_from_workspace_sharing,
+};
 
 use crate::MonitorError;
 use crate::secrets::{
@@ -829,6 +837,14 @@ impl ProfileStore {
             .map_err(management_to_monitor),
             Err(err) => Err(management_to_monitor(err)),
         }
+    }
+
+    /// Pure read-only load used by dry-run operations so zero files or locks are created on disk.
+    pub(crate) fn load_readonly(home: impl AsRef<Path>) -> Result<Vec<Profile>, MonitorError> {
+        let home = home.as_ref();
+        let dir = Self::directory_checked(home)?;
+        let snap = RegistrySnapshot::read(&dir, home).map_err(management_to_monitor)?;
+        Ok(snap.combined_profiles())
     }
 
     /// Fast read-only emitter for zsh `precmd`/`preexec` hooks: no lock, no shell discovery,

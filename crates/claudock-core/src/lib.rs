@@ -47,9 +47,10 @@ pub use policy::{
     LaunchCredential, PREFERENCES_DOMAIN, REQUIRE_INFERENCE_TOKEN_KEY,
 };
 pub use profile::{
-    EndpointConfiguration, EndpointError, ManagementError, PreparedWorkspace, Profile,
-    ProfileAuthKind, ProfileDiscovery, ProfileManager, ProfileStore, SharedProfileWorkspace,
-    SubscriptionConfiguration, VertexConfiguration,
+    CANONICAL_DIRECTORIES, EndpointConfiguration, EndpointError, ManagementError,
+    PreparedWorkspace, Profile, ProfileAuthKind, ProfileDiscovery, ProfileManager, ProfileStore,
+    SharedProfileWorkspace, SharedWorkspaceSyncOptions, SharedWorkspaceSyncReport,
+    SubscriptionConfiguration, VertexConfiguration, is_excluded_from_workspace_sharing,
 };
 pub use secrets::{
     APIKeyError, APIKeyStore, ConsoleAPIKey, ConsoleLogin, ConsoleLoginError, EndpointAPIKey,

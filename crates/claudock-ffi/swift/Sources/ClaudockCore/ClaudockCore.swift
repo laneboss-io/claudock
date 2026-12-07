@@ -227,6 +227,19 @@ public struct KernelAnalyticsResult: Decodable, Equatable, Sendable {
     public let lastReadBytes: Int64
 }
 
+public struct KernelSharedWorkspaceSyncReport: Codable, Equatable, Sendable {
+    public let dryRun: Bool
+    public let profilesScanned: Int
+    public let linksCreated: Int
+    public let entriesMerged: Int
+    public let backupsCreated: Int
+    public let claudeJsonUpdated: Int
+    public let mcpOAuthUpdated: Int
+    public let backupDirectory: String?
+    public let mcpOAuthServers: [String]
+    public let warnings: [String]
+}
+
 private struct CreditStatusBox: Decodable {
     let status: KernelCreditStatus?
 }
@@ -577,6 +590,22 @@ public enum ClaudockKernel {
     public static func importShellProfiles(home: String) throws -> [KernelProfile] {
         let ptr = home.withCString { claudock_profile_import_shell_json($0) }
         return try decodeEnvelope(ptr)
+    }
+
+    public static func syncSharedProfiles(
+        home: String,
+        dryRun: Bool = false,
+        syncMcpOAuth: Bool = true
+    ) throws -> KernelSharedWorkspaceSyncReport {
+        struct Req: Encodable {
+            let home: String
+            let dryRun: Bool
+            let syncMcpOAuth: Bool
+        }
+        return try callJSON(
+            Req(home: home, dryRun: dryRun, syncMcpOAuth: syncMcpOAuth),
+            claudock_sync_shared_profiles_json
+        )
     }
 
     // MARK: Secrets & Keychain Inventory

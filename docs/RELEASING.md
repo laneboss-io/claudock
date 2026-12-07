@@ -11,17 +11,21 @@ Use this checklist for a versioned source or macOS app release. The project prov
 
 ## Reproduce tests and packaging
 
-On macOS 14 or newer with full Xcode 16 or newer, run:
+On macOS 14 or newer with Rust (`cargo`) and full Xcode 16 or newer, run:
 
 ```sh
+cargo --version
 xcrun swift --version
-xcrun swift build
-xcrun swift test
-python3 Tests/CLIIntegration/check.py
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --features claudock-core/test-endpoints,claudock-cli/test-endpoints -- -D warnings
+cargo test --workspace --features claudock-core/test-endpoints,claudock-cli/test-endpoints
+cargo build --release -p claudock-ffi -p claudock-cli
+DEVELOPER_DIR=/Applications/Xcode.app xcrun swift test --package-path crates/claudock-ffi/swift
+DEVELOPER_DIR=/Applications/Xcode.app xcrun swift test --package-path macos
 ./scripts/install-cli.sh /tmp/claudock-release-check/bin
 '/tmp/claudock-release-check/bin/claudock' --help
 '/tmp/claudock-release-check/bin/claudock' version
-xcrun swift build --package-path macos
 ./scripts/build-app.sh dist/release-check
 codesign --verify --strict --verbose=2 'dist/release-check/Claudock.app/Contents/MacOS/claudock'
 codesign --verify --strict --verbose=2 'dist/release-check/Claudock.app'
@@ -30,7 +34,7 @@ lipo -archs 'dist/release-check/Claudock.app/Contents/MacOS/ClaudockApp'
 'dist/release-check/Claudock.app/Contents/MacOS/claudock' version
 ```
 
-The standalone CLI builds and installs from the root without the app. The installer receives a binary directory as its prefix; always use a temporary prefix for release checks. The optional app builds from `macos/`, which depends on the root core library, and packaging retains `Contents/MacOS/claudock` for existing callers. Use a fresh app output directory; the packaging script refuses to replace an existing app. For a custom Xcode installation, set `DEVELOPER_DIR` to its `Contents/Developer` directory. Neither package has third-party Swift dependencies. This is a reproducible procedure, not a claim of byte-identical binaries across different toolchains or signing times.
+The standalone CLI (`crates/claudock-cli`) builds and installs from the Rust workspace without Xcode or the macOS app, on both macOS and Linux. The installer receives a binary directory as its prefix; always use a temporary prefix for release checks. The optional app builds from `macos/`, linking `ClaudockCore` (`crates/claudock-ffi/swift` + `libclaudock_ffi.a`) statically, and packaging retains `Contents/MacOS/claudock` for existing callers. Use a fresh app output directory; the packaging script refuses to replace an existing app. For a custom Xcode installation, set `DEVELOPER_DIR` to its `Contents/Developer` directory. Neither Swift package has third-party Swift dependencies. This is a reproducible procedure, not a claim of byte-identical binaries across different toolchains or signing times.
 
 The bundle includes the MIT license. Before signing, the build removes debug-map symbols with `strip -S` so release executables do not expose local object-file paths. Executable code sections, Swift runtime metadata, and exported symbols remain present.
 

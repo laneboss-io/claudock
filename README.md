@@ -34,6 +34,7 @@ The prefix is the directory that receives `claudock` directly; the installer doe
 claudock profile list
 claudock profile add work
 claudock profile login work
+claudock profile sync
 claudock run work
 claudock run work -- --resume
 claudock usage --max-age 600
@@ -41,7 +42,7 @@ claudock available --names --max-age 600
 claudock version
 ```
 
-`run` starts Claude Code in the current directory. Put Claude Code arguments after `--`; `--resume` opens its session picker. Profiles share your default Claude history, settings, plugins, and skills while keeping separate logins. See [account types](#add-your-accounts), [cached readings](#cached-readings-and-rate-limits), and the complete [command cheat sheet](#command-cheat-sheet).
+`run` starts Claude Code in the current directory. Put Claude Code arguments after `--`; `--resume` opens its session picker. Every Claude profile shares conversations, history, memory, plugins, skills, settings, MCP servers, and generic MCP OAuth tokens while keeping each profile's Claude Code login credential separate; `claudock run` syncs automatically before launch, and `claudock profile sync` syncs all Claude profiles on demand. See [account types](#add-your-accounts), [cached readings](#cached-readings-and-rate-limits), and the complete [command cheat sheet](#command-cheat-sheet).
 
 Installing the CLI gives you the command through `PATH`. [Shell integration](#shell-integration-optional) is an additional option for `claude-NAME` shortcuts.
 
@@ -100,7 +101,7 @@ A third-party endpoint profile is added in Terminal: see [Use a third-party endp
 
 In the app, open **Manage profiles**: the button at the bottom of the dashboard, or **Manage profiles…** in the … menu. Under **Add an account**, choose the account type, type a name, and choose **Add profile**.
 
-A name has 1 to 40 letters, numbers, hyphens, or underscores, and starts with a letter or number. The names `default` and `auto` are reserved. A new profile keeps its own login and shares session history, settings, plugins, and skills with your default `~/.claude` setup.
+A name has 1 to 40 letters, numbers, hyphens, or underscores, and starts with a letter or number. The names `default` and `auto` are reserved. Claude profiles keep their own Claude Code login credentials while sharing conversations, history, memory, settings, plugins, skills, MCP settings, and generic MCP OAuth tokens with `~/.claude` (run `claudock profile sync` or click **Sync shared settings** in **Manage profiles** to sync all existing/imported profiles at once).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/profiles.png">
@@ -556,6 +557,7 @@ claudock profile clear-token NAME                                               
 claudock profile rename NAME NEWNAME                                                              # Rename a profile; its data and login stay
 claudock profile remove NAME                                                                      # Remove a profile; Claude data and credentials stay
 claudock profile login NAME [--console]                                                           # Sign in again; --console uses a Console account
+claudock profile sync [--dry-run] [--json] [--no-mcp-oauth]                                       # Sync shared workspace, .claude.json MCP/settings, and MCP OAuth across Claude profiles
 claudock profile import-shell                                                                     # Import claude-NAME functions from your zsh files
 claudock run NAME [--allow-cross-provider-resume] [-- CLAUDE_ARGS...]                             # Start Claude Code under a profile
 claudock usage [--max-age SECONDS | --fresh]                                                      # Print limits and Console credit

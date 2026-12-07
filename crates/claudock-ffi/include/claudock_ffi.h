@@ -75,6 +75,12 @@ char *claudock_profile_set_endpoint_json(const char *request_json);
 char *claudock_profile_set_auth_kind_json(const char *request_json);
 char *claudock_profile_import_shell_json(const char *home);
 
+/// Synchronizes shared workspace links, `.claude.json` shared settings/MCP, and optional
+/// generic MCP OAuth entries across all Claude profiles under `home`.
+/// `request_json`: {"home": "...", "dryRun"?: false, "syncMcpOAuth"?: true}
+/// Returns JSON envelope: {"ok": <SharedWorkspaceSyncReport>} or {"err": {"code": ..., "message": ...}}.
+char *claudock_sync_shared_profiles_json(const char *request_json);
+
 // --- Secrets & Keychain Inventory ---
 
 char *claudock_api_key_status_json(const char *request_json);

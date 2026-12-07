@@ -512,4 +512,79 @@ final class ClaudockCoreTests: XCTestCase {
             }
         }
     }
+
+    func testSyncSharedProfilesThroughFFI() throws {
+        try withTempHome { home in
+            try withFileCredentialStore(in: home) {
+                let alpha = try ProfileManager.add(name: "alpha", home: home.path)
+                let beta = try ProfileManager.add(name: "beta", home: home.path)
+
+                let alphaURL = URL(fileURLWithPath: alpha.configDirectory, isDirectory: true)
+                let betaURL = URL(fileURLWithPath: beta.configDirectory, isDirectory: true)
+                let alphaState: [String: Any] = [
+                    "oauthAccount": ["emailAddress": "alpha@fixture.test"],
+                    "theme": "dark",
+                    "mcpServers": ["linear": ["command": "npx", "args": ["linear-mcp"]]],
+                ]
+                let betaState: [String: Any] = [
+                    "oauthAccount": ["emailAddress": "beta@fixture.test"],
+                ]
+                try JSONSerialization.data(withJSONObject: alphaState)
+                    .write(to: alphaURL.appendingPathComponent(".claude.json"))
+                try JSONSerialization.data(withJSONObject: betaState)
+                    .write(to: betaURL.appendingPathComponent(".claude.json"))
+
+                // Add a custom shared file in ~/.claude after profiles were created.
+                let customFile = home.appendingPathComponent(".claude/custom-shared.txt")
+                try Data("hello\n".utf8).write(to: customFile)
+
+                let dry = try ClaudockKernel.syncSharedProfiles(
+                    home: home.path,
+                    dryRun: true,
+                    syncMcpOAuth: false
+                )
+                XCTAssertTrue(dry.dryRun)
+                XCTAssertEqual(dry.profilesScanned, 3)
+                XCTAssertEqual(dry.linksCreated, 2)
+                XCTAssertGreaterThanOrEqual(dry.claudeJsonUpdated, 2)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: betaURL.appendingPathComponent("custom-shared.txt").path))
+
+                let live = try ProfileManager.syncSharedProfiles(
+                    home: home.path,
+                    dryRun: false,
+                    syncMcpOAuth: false
+                )
+                XCTAssertFalse(live.dryRun)
+                XCTAssertEqual(live.profilesScanned, 3)
+                XCTAssertEqual(live.linksCreated, 2)
+                XCTAssertGreaterThanOrEqual(live.claudeJsonUpdated, 2)
+                XCTAssertTrue(live.warnings.isEmpty)
+
+                // Verify beta got custom-shared.txt and shared settings while preserving oauthAccount.
+                XCTAssertEqual(
+                    try String(contentsOf: betaURL.appendingPathComponent("custom-shared.txt"), encoding: .utf8),
+                    "hello\n"
+                )
+                let betaAfterData = try Data(contentsOf: betaURL.appendingPathComponent(".claude.json"))
+                let betaAfter = try XCTUnwrap(
+                    try JSONSerialization.jsonObject(with: betaAfterData) as? [String: Any]
+                )
+                XCTAssertEqual((betaAfter["oauthAccount"] as? [String: Any])?["emailAddress"] as? String, "beta@fixture.test")
+                XCTAssertEqual(betaAfter["theme"] as? String, "dark")
+                XCTAssertEqual(
+                    ((betaAfter["mcpServers"] as? [String: Any])?["linear"] as? [String: Any])?["command"] as? String,
+                    "npx"
+                )
+
+                // Second sync is idempotent.
+                let again = try ProfileManager.syncSharedProfiles(
+                    home: home.path,
+                    dryRun: false,
+                    syncMcpOAuth: false
+                )
+                XCTAssertEqual(again.linksCreated, 0)
+                XCTAssertEqual(again.claudeJsonUpdated, 0)
+            }
+        }
+    }
 }

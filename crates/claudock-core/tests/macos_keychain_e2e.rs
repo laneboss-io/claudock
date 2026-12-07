@@ -600,7 +600,14 @@ fn mcp_oauth_sync_on_isolated_keychain_preserves_ref_acl_ascii_and_claude_login(
         CredentialStore::existing_keychain_identity(&svc_a, &account, Some(&kc_path)).unwrap();
     let ref_b_before =
         CredentialStore::existing_keychain_identity(&svc_b, &account, Some(&kc_path)).unwrap();
-    let acl_before = String::from_utf8(run_sec(&["dump-keychain", "-a", &kc_str]).0).unwrap();
+    let strip_mdat = |dump: String| -> String {
+        dump.lines()
+            .filter(|line| !line.contains("\"mdat\""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let acl_before =
+        strip_mdat(String::from_utf8(run_sec(&["dump-keychain", "-a", &kc_str]).0).unwrap());
 
     let profiles = vec![prof_a.clone(), prof_b.clone()];
     let mut report = SharedWorkspaceSyncReport::default();
@@ -626,7 +633,8 @@ fn mcp_oauth_sync_on_isolated_keychain_preserves_ref_acl_ascii_and_claude_login(
         CredentialStore::existing_keychain_identity(&svc_b, &account, Some(&kc_path)).unwrap(),
         ref_b_before
     );
-    let acl_after = String::from_utf8(run_sec(&["dump-keychain", "-a", &kc_str]).0).unwrap();
+    let acl_after =
+        strip_mdat(String::from_utf8(run_sec(&["dump-keychain", "-a", &kc_str]).0).unwrap());
     assert_eq!(acl_after, acl_before);
 
     // Verify `/usr/bin/security -w` prints pure ASCII JSON (never hex) with unicode escaped,

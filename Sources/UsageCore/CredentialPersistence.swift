@@ -16,6 +16,17 @@ struct StoredCredentials: @unchecked Sendable {
 
 private let keychainInteractionLock = NSLock()
 private let credentialSizeLimit = 1_048_576
+private let securityStdinCommandLimit = 4_032
+private let keychainCredentialSizeLimit = 131_072
+
+enum SecurityWritePlan: Equatable, Sendable {
+    /// Tier 1: `security -i` with `-X "<hex>"` on stdin (zero argv exposure, arbitrary bytes).
+    case stdinHex(Data)
+    /// Tier 2: `security -i` with `-w "<escaped>"` on stdin (zero argv exposure, printable ASCII 0x20...0x7E).
+    case stdinPlain(Data)
+    /// Tier 3: `/usr/bin/security add-generic-password -U ... -X <hex>` via argv (matches Claude Code 2.1.337 fallback).
+    case argvHex([String])
+}
 
 extension CredentialStore {
     static func readStored(profile: Profile) throws -> StoredCredentials {
@@ -93,6 +104,36 @@ extension CredentialStore {
         return decoded
     }
 
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
+    private static func hexEncode(_ data: Data) -> String {
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(data.count * 2)
+        for byte in data {
+            bytes.append(hexDigits[Int(byte >> 4)])
+            bytes.append(hexDigits[Int(byte & 0x0F)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private static func escapeSecurityPlaintext(_ data: Data, maxLength: Int) -> [UInt8]? {
+        guard maxLength >= data.count else { return nil }
+        var escaped = [UInt8]()
+        escaped.reserveCapacity(min(maxLength, data.count + 64))
+        for byte in data {
+            guard (0x20...0x7E).contains(byte) else { return nil }
+            if byte == 0x5C || byte == 0x22 { escaped.append(0x5C) }
+            escaped.append(byte)
+            if escaped.count > maxLength { return nil }
+        }
+        return escaped
+    }
+
+    private static func isValidKeychainPath(_ path: String) -> Bool {
+        guard path.hasPrefix("/") else { return false }
+        return !path.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F || $0 == 0x22 || $0 == 0x5C })
+    }
+
     private static func validateKeychainSelectors(account: String, service: String, keychainPath: String?) throws {
         let allowedAccount = #"\A[a-zA-Z0-9._-]+\z"#
         let allowedService = #"\AClaude Code-credentials(?:-[a-f0-9]{8})?\z"#
@@ -101,35 +142,92 @@ extension CredentialStore {
               !account.utf8.contains(10), !account.utf8.contains(13),
               !service.utf8.contains(10), !service.utf8.contains(13),
               !account.utf8.contains(0), !service.utf8.contains(0),
-              keychainPath.map({ $0.hasPrefix("/") && !$0.utf8.contains(0) }) ?? true else {
+              keychainPath.map(isValidKeychainPath) ?? true else {
             throw MonitorError.credentialWriteFailed
         }
     }
 
-    /// Replaces the value of the one existing item. `account` and `keychainPath` default to the signed-in user and
-    /// the default search list; tests pass a temporary keychain file.
+    /// Selects the `/usr/bin/security` write tier for a Keychain credential payload so every write
+    /// executes as `/usr/bin/security` and preserves the `apple-tool:` XARA partition ID:
+    /// 1. `security -i` with `-X "<hex>"` when total command UTF-8 bytes `<= 4,032` (stdin only).
+    /// 2. `security -i` with `-w "<escaped>"` when payload is printable ASCII (`0x20...0x7E`) and
+    ///    total command UTF-8 bytes `<= 4,032` (stdin only).
+    /// 3. Direct `/usr/bin/security add-generic-password -U ... -X <hex>` up to 128 KiB (matches Claude Code 2.1.337).
+    static func securityWritePlan(_ data: Data, account: String, service: String,
+                                  keychainPath: String? = nil) throws -> SecurityWritePlan {
+        try validateKeychainSelectors(account: account, service: service, keychainPath: keychainPath)
+        guard data.count <= keychainCredentialSizeLimit else { throw MonitorError.credentialWriteFailed }
+
+        let keychainSuffix = keychainPath.map { " \"\($0)\"" } ?? ""
+        let stdinSuffix = "\"\(keychainSuffix)\n"
+
+        // Tier 1: `security -i` with `-X "<hex>"`
+        let hexPrefix = "add-generic-password -U -a \"\(account)\" -s \"\(service)\" -X \""
+        if hexPrefix.utf8.count + data.count * 2 + stdinSuffix.utf8.count <= securityStdinCommandLimit {
+            return .stdinHex(Data((hexPrefix + hexEncode(data) + stdinSuffix).utf8))
+        }
+
+        // Tier 2: `security -i` with `-w "<escaped>"` for printable ASCII 0x20...0x7E
+        let plainPrefix = "add-generic-password -U -a \"\(account)\" -s \"\(service)\" -w \""
+        let maxEscapedBytes = securityStdinCommandLimit - plainPrefix.utf8.count - stdinSuffix.utf8.count
+        if maxEscapedBytes >= data.count, let escaped = escapeSecurityPlaintext(data, maxLength: maxEscapedBytes) {
+            var command = Data()
+            command.reserveCapacity(plainPrefix.utf8.count + escaped.count + stdinSuffix.utf8.count)
+            command.append(contentsOf: plainPrefix.utf8)
+            command.append(contentsOf: escaped)
+            command.append(contentsOf: stdinSuffix.utf8)
+            return .stdinPlain(command)
+        }
+
+        // Tier 3: `/usr/bin/security add-generic-password -U -a <account> -s <service> -X <hex> [keychainPath]`
+        var arguments = ["add-generic-password", "-U", "-a", account, "-s", service, "-X", hexEncode(data)]
+        if let keychainPath { arguments.append(keychainPath) }
+        return .argvHex(arguments)
+    }
+
+    /// Runs `/usr/bin/security` directly with explicit arguments and a 2-second timeout.
+    private static func runSecurityWriteArguments(_ arguments: [String]) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        let deadline = DispatchWorkItem { if process.isRunning { process.terminate() } }
+        do { try process.run() } catch { return false }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2, execute: deadline)
+        process.waitUntilExit()
+        deadline.cancel()
+        return process.terminationReason == .exit && process.terminationStatus == 0
+    }
+
+    /// Replaces the value of the one existing item through `/usr/bin/security` so macOS preserves the
+    /// `apple-tool:` XARA partition ID (direct `SecItemUpdate` from ClaudockApp would overwrite it to
+    /// ClaudockApp's code identity and cause Keychain prompts for Claude Code and `security`).
+    /// `account` and `keychainPath` default to the signed-in user and the default search list;
+    /// tests pass a temporary keychain file.
     static func updateExistingKeychain(_ data: Data, record: StoredCredentials, service: String,
                                        account: String = NSUserName(), keychainPath: String? = nil) throws {
-        try validateKeychainSelectors(account: account, service: service, keychainPath: keychainPath)
+        let plan = try securityWritePlan(data, account: account, service: service, keychainPath: keychainPath)
         try requireUnlockedKeychain(at: keychainPath)
         let identity = try existingKeychainIdentity(service: service, account: account, keychainPath: keychainPath)
         let current = try rereadKeychainForWrite(service: service, account: account, keychainPath: keychainPath)
         guard sameCredentialJSON(current, record.data),
               try existingKeychainIdentity(service: service, account: account, keychainPath: keychainPath) == identity else { throw MonitorError.credentialChanged }
-        // Update the existing item in place by its persistent reference: no size ceiling, no
-        // secret in argv or a pipe, the item's ACL stays as Claude Code created it, and an item
-        // deleted since the check above is reported, never recreated (unlike `security -U`).
-        try withKeychainInteractionDisabled {
-            let query: [String: Any] = [kSecValuePersistentRef as String: identity,
-                                         kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail]
-            let attributes: [String: Any] = [kSecValueData as String: data]
-            let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-            if status == errSecItemNotFound { throw MonitorError.credentialChanged }
-            guard status == errSecSuccess else { throw MonitorError.credentialWriteFailed }
+        // security -U has an upsert primitive. Claude's shared storage lock plus these
+        // before/after guards coordinate normal writers; this is not an unconditional
+        // no-recreation guarantee against another process bypassing that lock.
+        switch plan {
+        case .stdinHex(let command), .stdinPlain(let command):
+            guard runSecurityCommand(command) else { throw MonitorError.credentialWriteFailed }
+        case .argvHex(let arguments):
+            guard runSecurityWriteArguments(arguments) else { throw MonitorError.credentialWriteFailed }
         }
         guard try existingKeychainIdentity(service: service, account: account, keychainPath: keychainPath) == identity else { throw MonitorError.credentialChanged }
         let saved = try rereadKeychainForWrite(service: service, account: account, keychainPath: keychainPath)
         guard saved == data, try existingKeychainIdentity(service: service, account: account, keychainPath: keychainPath) == identity else { throw MonitorError.credentialChanged }
+        // If identity changed, preserve the replacement. It cannot be attributed safely
+        // to this command, even when it happens to contain the bytes we attempted to save.
     }
 
     private static func rereadKeychainForWrite(service: String, account: String, keychainPath: String?) throws -> Data {

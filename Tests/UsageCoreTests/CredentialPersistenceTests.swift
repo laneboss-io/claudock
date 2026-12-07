@@ -142,14 +142,28 @@ final class CredentialPersistenceTests: XCTestCase {
         return (refreshed, writes, exchanges)
     }
 
-    func testKeychainUpdatesAboveTheSecurityStdinLimitKeepIdentityAndAccessList() async throws {
+    func testKeychainUpdatesAcrossAllThreeTiersKeepIdentityAndAccessList() async throws {
         try await withTemporaryKeychain { keychain in
             var record = try read(keychain)
             XCTAssertEqual(record.data.count, 2_107)
             let ref = try persistentRef(keychain), access = try accessList(keychain)
             XCTAssertTrue(access.contains("/usr/bin/security"), access)
-            for (index, size) in [2_107, 50_000, 1_048_576].enumerated() {
-                let updated = try credentialDocument(size: size, access: "fixture-access-\(index)", refresh: "fixture-refresh-\(index)")
+            let cases: [(size: Int, expectedTier: String)] = [
+                (500, "stdinHex"),
+                (2_107, "stdinPlain"),
+                (50_000, "argvHex"),
+                (131_072, "argvHex")
+            ]
+            for (index, item) in cases.enumerated() {
+                let updated = try credentialDocument(size: item.size, access: "fixture-access-\(index)", refresh: "fixture-refresh-\(index)")
+                let plan = try CredentialStore.securityWritePlan(updated, account: keychain.account, service: keychain.service,
+                                                                 keychainPath: keychain.path)
+                switch (item.expectedTier, plan) {
+                case ("stdinHex", .stdinHex(let cmd)): XCTAssertLessThanOrEqual(cmd.count, 4_032)
+                case ("stdinPlain", .stdinPlain(let cmd)): XCTAssertLessThanOrEqual(cmd.count, 4_032)
+                case ("argvHex", .argvHex(let args)): XCTAssertEqual(args.last, keychain.path)
+                default: XCTFail("Expected tier \(item.expectedTier) for size \(item.size), got \(plan)")
+                }
                 try write(updated, replacing: record, in: keychain)
                 XCTAssertEqual(try persistentRef(keychain), ref)
                 XCTAssertEqual(try accessList(keychain), access)
@@ -159,6 +173,132 @@ final class CredentialPersistenceTests: XCTestCase {
                 record = try read(keychain)
                 XCTAssertEqual(record.data, updated)
             }
+        }
+    }
+
+    func testSecurityWritePlanSelectsTiersAndEnforcesLimitsAndSelectors() throws {
+        let account = "fixture-user"
+        let service = "Claude Code-credentials-01234567"
+        let path = "/tmp/isolated.keychain-db"
+
+        // Tier 1: small payload (~500B) uses `security -i` with `-X "<hex>"`
+        let small = try credentialDocument(size: 500)
+        guard case .stdinHex(let smallCmd) = try CredentialStore.securityWritePlan(small, account: account, service: service) else {
+            return XCTFail("Expected Tier 1 .stdinHex for 500B payload")
+        }
+        XCTAssertLessThanOrEqual(smallCmd.count, 4_032)
+        XCTAssertEqual(String(decoding: smallCmd, as: UTF8.self),
+                       "add-generic-password -U -a \"\(account)\" -s \"\(service)\" -X \"\(hex(small))\"\n")
+
+        // Tier 1 also handles non-ASCII bytes when they fit within 4,032B
+        let smallUnicode = try credentialDocument(size: 500, note: "採樣🌿")
+        guard case .stdinHex(let smallUnicodeCmd) = try CredentialStore.securityWritePlan(smallUnicode, account: account, service: service, keychainPath: path) else {
+            return XCTFail("Expected Tier 1 .stdinHex for 500B Unicode payload")
+        }
+        XCTAssertLessThanOrEqual(smallUnicodeCmd.count, 4_032)
+        XCTAssertTrue(String(decoding: smallUnicodeCmd, as: UTF8.self).hasSuffix("\" \"\(path)\"\n"))
+
+        // Exact Tier 1 / Tier 2 boundary (4,032B command)
+        let tier1Overhead = "add-generic-password -U -a \"\(account)\" -s \"\(service)\" -X \"\"\n".utf8.count
+        let maxTier1Raw = (4_032 - tier1Overhead) / 2
+        let atTier1Cap = Data(repeating: UInt8(ascii: "a"), count: maxTier1Raw)
+        guard case .stdinHex(let tier1CapCmd) = try CredentialStore.securityWritePlan(atTier1Cap, account: account, service: service) else {
+            return XCTFail("Expected Tier 1 at exact cap")
+        }
+        XCTAssertLessThanOrEqual(tier1CapCmd.count, 4_032)
+        let overTier1Cap = Data(repeating: UInt8(ascii: "a"), count: maxTier1Raw + 1)
+        guard case .stdinPlain(let justTier2Cmd) = try CredentialStore.securityWritePlan(overTier1Cap, account: account, service: service) else {
+            return XCTFail("Expected Tier 2 immediately above Tier 1 cap")
+        }
+        XCTAssertLessThanOrEqual(justTier2Cmd.count, 4_032)
+
+        // Tier 2: medium printable-ASCII payload (2,107B) uses `security -i` with `-w "<escaped>"` (no argv secrets)
+        let medium = try credentialDocument(size: 2_107)
+        guard case .stdinPlain(let mediumCmd) = try CredentialStore.securityWritePlan(medium, account: account, service: service) else {
+            return XCTFail("Expected Tier 2 .stdinPlain for 2,107B printable ASCII payload")
+        }
+        XCTAssertLessThanOrEqual(mediumCmd.count, 4_032)
+        let mediumText = String(decoding: mediumCmd, as: UTF8.self)
+        XCTAssertTrue(mediumText.hasPrefix("add-generic-password -U -a \"\(account)\" -s \"\(service)\" -w \""))
+        XCTAssertTrue(mediumText.hasSuffix("\"\n"))
+
+        // Exact Tier 2 / Tier 3 boundary, including escaping growth for `"` and `\`
+        let tier2Overhead = "add-generic-password -U -a \"\(account)\" -s \"\(service)\" -w \"\"\n".utf8.count
+        let maxTier2Escaped = 4_032 - tier2Overhead
+        let atTier2Cap = Data(repeating: UInt8(ascii: "a"), count: maxTier2Escaped)
+        guard case .stdinPlain(let tier2CapCmd) = try CredentialStore.securityWritePlan(atTier2Cap, account: account, service: service) else {
+            return XCTFail("Expected Tier 2 at exact 4,032B command cap")
+        }
+        XCTAssertEqual(tier2CapCmd.count, 4_032)
+        let pushedOverByEscape = Data(repeating: UInt8(ascii: "a"), count: maxTier2Escaped - 1) + Data([UInt8(ascii: "\"")])
+        guard case .argvHex = try CredentialStore.securityWritePlan(pushedOverByEscape, account: account, service: service) else {
+            return XCTFail("Expected Tier 3 when escaping pushes command to 4,033B")
+        }
+
+        // Non-ASCII and control-byte payloads above Tier 1 skip Tier 2 and use Tier 3 cleanly
+        let mediumUnicode = try credentialDocument(size: 2_107, note: "採樣🌿")
+        guard case .argvHex(let unicodeArgs) = try CredentialStore.securityWritePlan(mediumUnicode, account: account, service: service) else {
+            return XCTFail("Expected Tier 3 .argvHex for 2,107B non-ASCII payload")
+        }
+        XCTAssertEqual(unicodeArgs, ["add-generic-password", "-U", "-a", account, "-s", service, "-X", hex(mediumUnicode)])
+
+        for nonPrintableByte: UInt8 in [0x0A, 0x09, 0x1F, 0x7F] {
+            let payload = Data(repeating: UInt8(ascii: "a"), count: 2_106) + Data([nonPrintableByte])
+            guard case .argvHex = try CredentialStore.securityWritePlan(payload, account: account, service: service) else {
+                return XCTFail("Expected Tier 3 for non-printable byte 0x\(String(nonPrintableByte, radix: 16))")
+            }
+        }
+
+        // Tier 3: large payloads (50,000B and exact 131,072B cap)
+        for size in [50_000, 131_072] {
+            let large = try credentialDocument(size: size)
+            guard case .argvHex(let args) = try CredentialStore.securityWritePlan(large, account: account, service: service, keychainPath: path) else {
+                return XCTFail("Expected Tier 3 .argvHex for \(size)B payload")
+            }
+            XCTAssertEqual(args, ["add-generic-password", "-U", "-a", account, "-s", service, "-X", hex(large), path])
+        }
+
+        // Above 128 KiB cap is rejected cleanly
+        let tooLarge = Data(repeating: UInt8(ascii: "a"), count: 131_073)
+        XCTAssertThrowsError(try CredentialStore.securityWritePlan(tooLarge, account: account, service: service)) {
+            XCTAssertEqual($0 as? MonitorError, .credentialWriteFailed)
+        }
+
+        // Invalid keychainPath values are rejected
+        for invalidPath in ["", "relative.keychain-db", "/tmp/a\0b", "/tmp/a\nb", "/tmp/a\rb", "/tmp/a\"b", "/tmp/a\\b", "/tmp/a\u{7f}b"] {
+            XCTAssertThrowsError(try CredentialStore.securityWritePlan(small, account: account, service: service, keychainPath: invalidPath)) {
+                XCTAssertEqual($0 as? MonitorError, .credentialWriteFailed)
+            }
+        }
+    }
+
+    func testTier2PrintableAsciiRoundTripsAllCharactersByteForByteThroughRealSecurityStdin() async throws {
+        try await withTemporaryKeychain { keychain in
+            let record = try read(keychain)
+            let ref = try persistentRef(keychain), access = try accessList(keychain)
+            let allPrintableAscii = String(bytes: Array(UInt8(0x20)...UInt8(0x7E)), encoding: .ascii)!
+            let tricky = allPrintableAscii + #" \" \\ \n \t \u0041 -x --flag $HOME `id` 'single' ; # ! ~ | & > <"#
+            let payload = try credentialDocument(size: 2_300, access: "fixture-tier2-access",
+                                                 refresh: "fixture-tier2-refresh", note: tricky)
+            XCTAssertEqual(Set(payload), Set(UInt8(0x20)...UInt8(0x7E)), "payload must cover every printable ASCII byte 0x20...0x7E")
+            guard case .stdinPlain(let command) = try CredentialStore.securityWritePlan(payload, account: keychain.account,
+                                                                                        service: keychain.service,
+                                                                                        keychainPath: keychain.path) else {
+                return XCTFail("Expected Tier 2 .stdinPlain for 2,300B printable ASCII payload")
+            }
+            XCTAssertLessThanOrEqual(command.count, 4_032)
+
+            try write(payload, replacing: record, in: keychain)
+            XCTAssertEqual(try persistentRef(keychain), ref)
+            XCTAssertEqual(try accessList(keychain), access)
+            let printed = try printedValue(keychain)
+            XCTAssertEqual(printed.status, 0)
+            XCTAssertEqual(printed.data, payload + Data([10]))
+            let saved = try read(keychain)
+            XCTAssertEqual(saved.data, payload)
+            let root = try XCTUnwrap(JSONSerialization.jsonObject(with: saved.data) as? [String: Any])
+            let server = try XCTUnwrap((root["mcpOAuth"] as? [String: Any])?["fixture-server"] as? [String: Any])
+            XCTAssertEqual(server["note"] as? String, tricky)
         }
     }
 
@@ -222,8 +362,9 @@ final class CredentialPersistenceTests: XCTestCase {
         try await withTemporaryKeychain { keychain in
             let record = try read(keychain)
             let ref = try persistentRef(keychain)
-            let oversized = try credentialDocument(size: 1_048_577)
-            for invalid in [oversized, Data("not-json".utf8), Data("{}".utf8), Data(#"{"claudeAiOauth":{}}"#.utf8)] {
+            let oversizedKeychain = try credentialDocument(size: 131_073)
+            let oversizedGlobal = try credentialDocument(size: 1_048_577)
+            for invalid in [oversizedKeychain, oversizedGlobal, Data("not-json".utf8), Data("{}".utf8), Data(#"{"claudeAiOauth":{}}"#.utf8)] {
                 XCTAssertThrowsError(try write(invalid, replacing: record, in: keychain)) {
                     XCTAssertEqual($0 as? MonitorError, .credentialWriteFailed)
                 }
@@ -251,15 +392,22 @@ final class CredentialPersistenceTests: XCTestCase {
                             "Claude Code-credentials\" -a other"] {
                 rejected(account: keychain.account, service: service, path: keychain.path)
             }
-            for path in ["relative.keychain-db", "/tmp/fixture\0other"] {
+            for path in ["", "relative.keychain-db", "/tmp/fixture\0other", "/tmp/fixture\nother",
+                         "/tmp/fixture\rother", "/tmp/fixture\"other", "/tmp/fixture\\other", "/tmp/fixture\u{7f}other"] {
                 rejected(account: keychain.account, service: keychain.service, path: path)
             }
             XCTAssertEqual(try printedValue(keychain).data, record.data + Data([10]))
         }
     }
 
-    func testRefresherRenewsA2107ByteKeychainCredentialThatSecurityStdinCouldNotWrite() async throws {
+    func testRefresherRenewsA2107ByteKeychainCredentialUsingTier2StdinPlain() async throws {
         try await withTemporaryKeychain { keychain in
+            let initial = try read(keychain)
+            guard case .stdinPlain = try CredentialStore.securityWritePlan(initial.data, account: keychain.account,
+                                                                           service: keychain.service,
+                                                                           keychainPath: keychain.path) else {
+                return XCTFail("Expected Tier 2 .stdinPlain for 2,107B preflight write")
+            }
             let ref = try persistentRef(keychain), access = try accessList(keychain)
             let outcome = try await refresh(through: keychain)
             XCTAssertEqual(outcome.credentials.accessToken, "fixture-new-access")
@@ -267,6 +415,11 @@ final class CredentialPersistenceTests: XCTestCase {
             XCTAssertEqual(outcome.exchanges, 1)
             XCTAssertEqual(outcome.writes, 2, "preflight write and the renewal write")
             let saved = try read(keychain)
+            guard case .stdinPlain = try CredentialStore.securityWritePlan(saved.data, account: keychain.account,
+                                                                           service: keychain.service,
+                                                                           keychainPath: keychain.path) else {
+                return XCTFail("Expected Tier 2 .stdinPlain for 2,107B renewed document")
+            }
             XCTAssertEqual(try saved.credentials.accessToken, "fixture-new-access")
             XCTAssertEqual(try persistentRef(keychain), ref)
             XCTAssertEqual(try accessList(keychain), access)
@@ -278,6 +431,11 @@ final class CredentialPersistenceTests: XCTestCase {
         let seed = try credentialDocument(size: 6_000, note: note)
         let seedRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: seed) as? [String: Any])
         try await withTemporaryKeychain(seed: seed) { keychain in
+            guard case .argvHex = try CredentialStore.securityWritePlan(seed, account: keychain.account,
+                                                                        service: keychain.service,
+                                                                        keychainPath: keychain.path) else {
+                return XCTFail("Expected Tier 3 .argvHex for 6,000B Unicode credential")
+            }
             // The premise: security prints a value holding non-ASCII bytes as hex, which Claude Code cannot parse.
             let before = try printedValue(keychain)
             XCTAssertEqual(before.status, 0)
@@ -293,6 +451,11 @@ final class CredentialPersistenceTests: XCTestCase {
             XCTAssertEqual(printed.data.last, 10)
             let json = Data(printed.data.dropLast())
             XCTAssertGreaterThan(json.count, 2_107)
+            guard case .argvHex = try CredentialStore.securityWritePlan(json, account: keychain.account,
+                                                                        service: keychain.service,
+                                                                        keychainPath: keychain.path) else {
+                return XCTFail("Expected Tier 3 .argvHex for 6,000B renewed credential")
+            }
             XCTAssertTrue(json.allSatisfy { (0x20...0x7E).contains($0) }, "security printed hex or non-ASCII bytes")
             let escapedNote = ["63a1", "6a23", "d83c", "df3f"].map { #"\u"# + $0 }.joined()
             XCTAssertTrue(String(decoding: json, as: UTF8.self).contains(escapedNote))
@@ -483,6 +646,16 @@ final class CredentialPersistenceTests: XCTestCase {
                 }
             }
             XCTAssertEqual(try Data(contentsOf: file), original)
+        }
+    }
+
+    func testFileBackendStillSupportsOneMiBCredentialDocument() throws {
+        try fixture { profile, file in
+            let record = try readFile(profile)
+            let oneMiB = try credentialDocument(size: 1_048_576, access: "fixture-1mib-access", refresh: "fixture-1mib-refresh")
+            try CredentialStore.writeStored(oneMiB, replacing: record)
+            XCTAssertEqual(try Data(contentsOf: file), oneMiB)
+            XCTAssertEqual(try readFile(profile).credentials.accessToken, "fixture-1mib-access")
         }
     }
 

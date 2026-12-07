@@ -1,4 +1,5 @@
 use crate::credentials::{CredentialStore, Credentials, SubscriptionPlan};
+use crate::credit::APICreditStatus;
 use crate::oauth::CredentialRefresher;
 use crate::profile::{Profile, ProfileAuthKind, ProfileStore};
 use crate::{MonitorError, VERSION};
@@ -322,9 +323,15 @@ impl UsageSnapshot {
                 (window, used)
             })
             .collect();
-        let (window, used) = effective
-            .iter()
-            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal))?;
+        // Match Swift `Sequence.max(by: { $0.1 < $1.1 })`: on ties, keep the FIRST element.
+        let mut iter = effective.iter();
+        let mut tightest = iter.next()?;
+        for item in iter {
+            if item.1 > tightest.1 {
+                tightest = item;
+            }
+        }
+        let (window, used) = tightest;
         let full: Vec<_> = effective.iter().filter(|(_, u)| *u >= 100.0).collect();
         let available_again = if full.is_empty() || full.iter().any(|(w, _)| w.resets_at.is_none())
         {
@@ -396,6 +403,19 @@ impl AccountAvailability {
         error: Option<&MonitorError>,
         now: DateTime<Utc>,
     ) -> Self {
+        Self::classify_with_credit(profile, snapshot, error, None, false, now)
+    }
+
+    /// Exact match to `Sources/UsageCore/AccountAvailability.swift`: handles subscription
+    /// headroom AND Console/Vertex credit status (`credit.left <= 0` -> Full, `credit.is_low()` -> NearLimit).
+    pub fn classify_with_credit(
+        profile: &Profile,
+        snapshot: Option<&UsageSnapshot>,
+        error: Option<&MonitorError>,
+        credit: Option<&APICreditStatus>,
+        credit_failed: bool,
+        now: DateTime<Utc>,
+    ) -> Self {
         if profile.is_vertex
             || profile.discovery_note.is_some()
             || profile.auth_kind == ProfileAuthKind::Endpoint
@@ -404,7 +424,20 @@ impl AccountAvailability {
             return Self::Untracked;
         }
         if profile.auth_kind.tracks_credit() {
-            return Self::Untracked;
+            if credit_failed {
+                return Self::Attention;
+            }
+            let Some(credit) = credit else {
+                return Self::Untracked;
+            };
+            if !credit.left().is_positive() {
+                return Self::Full;
+            }
+            return if credit.is_low() {
+                Self::NearLimit
+            } else {
+                Self::Available
+            };
         }
         if error.is_some_and(Self::needs_sign_in) {
             return Self::Attention;
@@ -1468,6 +1501,95 @@ mod tests {
             !pruned
                 .profiles
                 .contains_key("Claude Code-credentials-00000100")
+        );
+    }
+
+    #[test]
+    fn headroom_tie_keeps_first_governing_window_and_credit_availability_matches_swift() {
+        use crate::credit::CreditDecimal;
+        let now = instant();
+        let snap = UsageSnapshot {
+            windows: vec![
+                UsageWindow {
+                    id: "seven_day".to_owned(),
+                    title: "Weekly · all models".to_owned(),
+                    percent: 0.0,
+                    resets_at: Some(now + Duration::days(3)),
+                },
+                UsageWindow {
+                    id: "weekly_scoped-1".to_owned(),
+                    title: "Weekly · Fable".to_owned(),
+                    percent: 0.0,
+                    resets_at: Some(now + Duration::days(3)),
+                },
+            ],
+            fetched_at: now,
+            extra_usage_enabled: false,
+            extra_usage_percent: None,
+        };
+        assert_eq!(
+            snap.headroom(now).unwrap().window.title,
+            "Weekly · all models"
+        );
+
+        let mut console = Profile::new("claude-con", "/tmp/con");
+        console.managed = true;
+        console.auth_kind = ProfileAuthKind::ApiKey;
+        assert_eq!(
+            AccountAvailability::classify_with_credit(&console, None, None, None, false, now),
+            AccountAvailability::Untracked
+        );
+        assert_eq!(
+            AccountAvailability::classify_with_credit(&console, None, None, None, true, now),
+            AccountAvailability::Attention
+        );
+        let full_credit = APICreditStatus::new(
+            CreditDecimal::parse_exact("100").unwrap(),
+            CreditDecimal::parse_exact("100").unwrap(),
+            now,
+        );
+        assert_eq!(
+            AccountAvailability::classify_with_credit(
+                &console,
+                None,
+                None,
+                Some(&full_credit),
+                false,
+                now
+            ),
+            AccountAvailability::Full
+        );
+        let low_credit = APICreditStatus::new(
+            CreditDecimal::parse_exact("100").unwrap(),
+            CreditDecimal::parse_exact("96").unwrap(),
+            now,
+        );
+        assert_eq!(
+            AccountAvailability::classify_with_credit(
+                &console,
+                None,
+                None,
+                Some(&low_credit),
+                false,
+                now
+            ),
+            AccountAvailability::NearLimit
+        );
+        let ok_credit = APICreditStatus::new(
+            CreditDecimal::parse_exact("100").unwrap(),
+            CreditDecimal::parse_exact("10").unwrap(),
+            now,
+        );
+        assert_eq!(
+            AccountAvailability::classify_with_credit(
+                &console,
+                None,
+                None,
+                Some(&ok_credit),
+                false,
+                now
+            ),
+            AccountAvailability::Available
         );
     }
 }

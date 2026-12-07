@@ -14,6 +14,7 @@ test-endpoints = ["claudock-core/test-endpoints"]
 [dependencies]
 chrono.workspace = true
 claudock-core = { path = "../claudock-core" }
+libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

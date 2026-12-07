@@ -31,6 +31,51 @@ char *claudock_read_usage_cache_json(const char *home, int64_t now_unix_ms);
 /// Returns JSON envelope: {"ok": {"profiles": [...]}} or {"err": {"code": ..., "message": ...}}.
 char *claudock_fetch_usage_pass_json(const char *request_json);
 
+// --- Profile Mutations ---
+
+char *claudock_profile_add_json(const char *request_json);
+char *claudock_profile_add_api_key_json(const char *request_json);
+char *claudock_profile_add_console_login_json(const char *request_json);
+char *claudock_profile_add_endpoint_json(const char *request_json);
+char *claudock_profile_add_vertex_json(const char *request_json);
+char *claudock_profile_add_codex_json(const char *request_json);
+char *claudock_profile_rename_json(const char *request_json);
+char *claudock_profile_remove_json(const char *request_json);
+char *claudock_profile_set_endpoint_json(const char *request_json);
+char *claudock_profile_set_auth_kind_json(const char *request_json);
+char *claudock_profile_import_shell_json(const char *home);
+
+// --- Secrets & Keychain Inventory ---
+
+char *claudock_api_key_status_json(const char *request_json);
+char *claudock_api_key_save_json(const char *request_json);
+char *claudock_api_key_delete_json(const char *request_json);
+char *claudock_endpoint_key_status_json(const char *request_json);
+char *claudock_endpoint_key_save_json(const char *request_json);
+char *claudock_endpoint_key_delete_json(const char *request_json);
+char *claudock_console_login_status_json(const char *request_json);
+char *claudock_mint_token_status_json(const char *request_json);
+char *claudock_mint_token_import_json(const char *request_json);
+char *claudock_mint_token_delete_json(const char *request_json);
+char *claudock_profile_keychain_lookup_json(const char *request_json);
+
+// --- Credit Ledger ---
+
+char *claudock_credit_status_json(const char *request_json);
+char *claudock_credit_set_balance_json(const char *request_json);
+
+// --- Shell Integration ---
+
+char *claudock_shell_status_json(const char *home);
+char *claudock_shell_enable_json(const char *request_json);
+char *claudock_shell_disable_json(const char *home);
+char *claudock_shell_upgrade_if_enabled_json(const char *home);
+
+// --- Inference Token Policy ---
+
+char *claudock_require_token_status_json(const char *home);
+char *claudock_require_token_set_json(const char *request_json);
+
 #ifdef __cplusplus
 }
 #endif

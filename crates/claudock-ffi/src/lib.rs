@@ -1,8 +1,13 @@
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use claudock_core::profile::service_name;
 use claudock_core::{
-    CredentialStore, MonitorError, ProfileStore, UsageCache, UsageCacheContents, UsageClient,
-    UsageFetcher, UsageReading, UsageResult,
+    APICreditAmount, APICreditError, APICreditStatus, APICreditStore, APIKeyError, APIKeyStore,
+    ConsoleAPIKey, ConsoleLogin, ConsoleLoginError, CredentialStore, EndpointAPIKey,
+    EndpointConfiguration, EndpointError, EndpointKeyError, EndpointKeyStore, InferenceTokenPolicy,
+    InferenceTokenPolicyError, ManagementError, MintTokenError, MintTokenStatus, MintTokenStore,
+    MonitorError, Profile, ProfileAuthKind, ProfileKeychainItems, ProfileManager, ProfileStore,
+    ShellIntegration, ShellIntegrationError, UsageCache, UsageCacheContents, UsageClient,
+    UsageFetcher, UsageReading, UsageResult, VertexConfiguration,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -59,8 +64,84 @@ fn monitor_err(err: MonitorError) -> (String, String) {
     (err.code().to_owned(), err.to_string())
 }
 
+fn mgmt_err(err: ManagementError) -> (String, String) {
+    (err.code().to_owned(), err.to_string())
+}
+
+fn endpoint_err(err: EndpointError) -> (String, String) {
+    (err.code().to_owned(), err.to_string())
+}
+
+fn api_key_err(err: APIKeyError) -> (String, String) {
+    (err.code().to_owned(), err.to_string())
+}
+
+fn endpoint_key_err(err: EndpointKeyError) -> (String, String) {
+    (err.code().to_owned(), err.to_string())
+}
+
+fn console_login_err(err: ConsoleLoginError) -> (String, String) {
+    (err.code().to_owned(), err.to_string())
+}
+
+fn mint_token_err(err: MintTokenError) -> (String, String) {
+    (err.code().to_owned(), err.to_string())
+}
+
+fn credit_err(err: APICreditError) -> (String, String) {
+    (err.code().to_owned(), err.to_string())
+}
+
+fn shell_err(err: ShellIntegrationError) -> (String, String) {
+    (err.code().to_owned(), err.to_string())
+}
+
+fn policy_err(err: InferenceTokenPolicyError) -> (String, String) {
+    (err.code().to_owned(), err.to_string())
+}
+
 fn json_err(err: serde_json::Error) -> (String, String) {
     ("invalid_json".to_owned(), err.to_string())
+}
+
+fn credit_status_json(st: &APICreditStatus) -> Value {
+    json!({
+        "balance": st.balance.to_string(),
+        "spent": st.spent.to_string(),
+        "left": st.left().to_string(),
+        "usedPercent": st.used_percent_text(),
+        "fraction": st.fraction(),
+        "isLow": st.is_low(),
+        "leftText": st.left_text(),
+        "balanceText": st.balance_text(),
+        "usageWindow": st.usage_window(),
+        "asOf": st.as_of.to_rfc3339_opts(SecondsFormat::Millis, true),
+    })
+}
+
+fn mint_status_json(status: &MintTokenStatus) -> Value {
+    match status {
+        MintTokenStatus::NotConfigured => json!({
+            "status": "none",
+            "expiresAt": Value::Null,
+            "identityVerified": false,
+        }),
+        MintTokenStatus::Active { expires_at } => json!({
+            "status": "active",
+            "expiresAt": expires_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+            "identityVerified": true,
+        }),
+        MintTokenStatus::Expired { expires_at } => json!({
+            "status": "expired",
+            "expiresAt": expires_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+            "identityVerified": false,
+        }),
+        MintTokenStatus::Imported { expires_at } => json!({
+            "status": "pasted-unverified",
+            "expiresAt": expires_at.map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            "identityVerified": false,
+        }),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -236,6 +317,645 @@ pub unsafe extern "C" fn claudock_fetch_usage_pass_json(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Profile Mutation FFI Exports
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct ProfileAddRequest {
+    home: String,
+    name: String,
+    #[serde(default, rename = "configDirectory")]
+    config_directory: Option<String>,
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_profile_add_json(request_json: *const c_char) -> *mut c_char {
+    run_envelope(|| {
+        let req: ProfileAddRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let profile = ProfileManager::add(&req.name, req.config_directory.as_deref(), &req.home)
+            .map_err(mgmt_err)?;
+        serde_json::to_value(profile).map_err(json_err)
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct ProfileAddAPIKeyRequest {
+    home: String,
+    name: String,
+    #[serde(rename = "apiKey")]
+    api_key: String,
+    #[serde(default, rename = "configDirectory")]
+    config_directory: Option<String>,
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_profile_add_api_key_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    run_envelope(|| {
+        let req: ProfileAddAPIKeyRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let key = ConsoleAPIKey::parse(&req.api_key).map_err(api_key_err)?;
+        let profile = ProfileManager::add_api_key(
+            &req.name,
+            &key,
+            req.config_directory.as_deref(),
+            &req.home,
+        )
+        .map_err(mgmt_err)?;
+        serde_json::to_value(profile).map_err(json_err)
+    })
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_profile_add_console_login_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    run_envelope(|| {
+        let req: ProfileAddRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let profile = ProfileManager::add_console_login(
+            &req.name,
+            req.config_directory.as_deref(),
+            &req.home,
+        )
+        .map_err(mgmt_err)?;
+        serde_json::to_value(profile).map_err(json_err)
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct ProfileAddEndpointRequest {
+    home: String,
+    name: String,
+    #[serde(rename = "baseURL")]
+    base_url: String,
+    model: String,
+    #[serde(default, rename = "behavesAs")]
+    behaves_as: Option<String>,
+    #[serde(rename = "apiKey")]
+    api_key: String,
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_profile_add_endpoint_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    run_envelope(|| {
+        let req: ProfileAddEndpointRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let endpoint =
+            EndpointConfiguration::new(&req.base_url, &req.model, req.behaves_as.as_deref())
+                .map_err(endpoint_err)?;
+        let key = EndpointAPIKey::parse(&req.api_key).map_err(endpoint_key_err)?;
+        let profile =
+            ProfileManager::add_endpoint(&req.name, endpoint, &key, &req.home).map_err(mgmt_err)?;
+        serde_json::to_value(profile).map_err(json_err)
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct ProfileAddVertexRequest {
+    home: String,
+    name: String,
+    project: String,
+    region: String,
+    #[serde(default)]
+    adc: Option<String>,
+    #[serde(default, rename = "configDirectory")]
+    config_directory: Option<String>,
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_profile_add_vertex_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    run_envelope(|| {
+        let req: ProfileAddVertexRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let vertex =
+            VertexConfiguration::new(req.project, req.region, req.adc).map_err(mgmt_err)?;
+        let profile = ProfileManager::add_vertex(
+            &req.name,
+            vertex,
+            req.config_directory.as_deref(),
+            &req.home,
+        )
+        .map_err(mgmt_err)?;
+        serde_json::to_value(profile).map_err(json_err)
+    })
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_profile_add_codex_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    run_envelope(|| {
+        let req: ProfileAddRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let profile =
+            ProfileManager::add_codex(&req.name, req.config_directory.as_deref(), &req.home)
+                .map_err(mgmt_err)?;
+        serde_json::to_value(profile).map_err(json_err)
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct ProfileRenameRequest {
+    home: String,
+    profile: Profile,
+    #[serde(rename = "newName")]
+    new_name: String,
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_profile_rename_json(request_json: *const c_char) -> *mut c_char {
+    run_envelope(|| {
+        let req: ProfileRenameRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let renamed =
+            ProfileManager::rename(&req.profile, &req.new_name, &req.home).map_err(mgmt_err)?;
+        serde_json::to_value(renamed).map_err(json_err)
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct ProfileRequest {
+    home: String,
+    profile: Profile,
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_profile_remove_json(request_json: *const c_char) -> *mut c_char {
+    run_envelope(|| {
+        let req: ProfileRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        ProfileManager::remove(&req.profile, &req.home).map_err(mgmt_err)?;
+        Ok(json!(true))
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct ProfileSetEndpointRequest {
+    home: String,
+    profile: Profile,
+    #[serde(rename = "baseURL")]
+    base_url: String,
+    model: String,
+    #[serde(default, rename = "behavesAs")]
+    behaves_as: Option<String>,
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_profile_set_endpoint_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    run_envelope(|| {
+        let req: ProfileSetEndpointRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let endpoint =
+            EndpointConfiguration::new(&req.base_url, &req.model, req.behaves_as.as_deref())
+                .map_err(endpoint_err)?;
+        let updated =
+            ProfileManager::set_endpoint(endpoint, &req.profile, &req.home).map_err(mgmt_err)?;
+        serde_json::to_value(updated).map_err(json_err)
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct ProfileSetAuthKindRequest {
+    home: String,
+    profile: Profile,
+    #[serde(rename = "authKind")]
+    auth_kind: ProfileAuthKind,
+    #[serde(default, rename = "apiKey")]
+    api_key: Option<String>,
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_profile_set_auth_kind_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    run_envelope(|| {
+        let req: ProfileSetAuthKindRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let parsed_key = match req.api_key.as_deref() {
+            Some(raw) => Some(ConsoleAPIKey::parse(raw).map_err(api_key_err)?),
+            None => None,
+        };
+        let home = req.home.clone();
+        let switched =
+            ProfileManager::set_auth_kind(req.auth_kind, &req.profile, &req.home, |switched| {
+                if let Some(ref key) = parsed_key {
+                    APIKeyStore::save(key, switched, &home)?;
+                }
+                Ok(())
+            })
+            .map_err(mgmt_err)?;
+        serde_json::to_value(switched).map_err(json_err)
+    })
+}
+
+/// # Safety
+/// `home` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_profile_import_shell_json(home: *const c_char) -> *mut c_char {
+    run_envelope(|| {
+        let home = read_c_str(home)?;
+        let profiles = ProfileManager::import_shell_profiles(&home).map_err(mgmt_err)?;
+        serde_json::to_value(profiles).map_err(json_err)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Secrets & Keychain Inventory FFI Exports
+// ---------------------------------------------------------------------------
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_api_key_status_json(request_json: *const c_char) -> *mut c_char {
+    run_envelope(|| {
+        let req: ProfileRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let saved = APIKeyStore::is_saved(&req.profile, &req.home).map_err(api_key_err)?;
+        Ok(json!({
+            "saved": saved,
+            "service": APIKeyStore::service_name(&req.profile),
+        }))
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct KeySaveRequest {
+    home: String,
+    profile: Profile,
+    #[serde(rename = "apiKey")]
+    api_key: String,
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_api_key_save_json(request_json: *const c_char) -> *mut c_char {
+    run_envelope(|| {
+        let req: KeySaveRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let key = ConsoleAPIKey::parse(&req.api_key).map_err(api_key_err)?;
+        APIKeyStore::save(&key, &req.profile, &req.home).map_err(api_key_err)?;
+        Ok(json!(true))
+    })
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_api_key_delete_json(request_json: *const c_char) -> *mut c_char {
+    run_envelope(|| {
+        let req: ProfileRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        APIKeyStore::delete(&req.profile, &req.home);
+        Ok(json!(true))
+    })
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_endpoint_key_status_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    run_envelope(|| {
+        let req: ProfileRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let saved =
+            EndpointKeyStore::is_saved(&req.profile, &req.home).map_err(endpoint_key_err)?;
+        Ok(json!({
+            "saved": saved,
+            "service": EndpointKeyStore::service_name(&req.profile),
+        }))
+    })
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_endpoint_key_save_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    run_envelope(|| {
+        let req: KeySaveRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let key = EndpointAPIKey::parse(&req.api_key).map_err(endpoint_key_err)?;
+        EndpointKeyStore::save(&key, &req.profile, &req.home).map_err(endpoint_key_err)?;
+        Ok(json!(true))
+    })
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_endpoint_key_delete_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    run_envelope(|| {
+        let req: ProfileRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        EndpointKeyStore::delete(&req.profile, &req.home);
+        Ok(json!(true))
+    })
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_console_login_status_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    run_envelope(|| {
+        let req: ProfileRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let signed_in =
+            ConsoleLogin::is_signed_in(&req.profile, &req.home).map_err(console_login_err)?;
+        let org = ConsoleLogin::organization_name(&req.profile, &req.home);
+        Ok(json!({
+            "signedIn": signed_in,
+            "organizationName": org,
+            "service": ConsoleLogin::keychain_service(&req.profile),
+        }))
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct MintTokenStatusRequest {
+    home: String,
+    profile: Profile,
+    #[serde(default, rename = "nowUnixMs")]
+    now_unix_ms: Option<i64>,
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_mint_token_status_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    run_envelope(|| {
+        let req: MintTokenStatusRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let now = req
+            .now_unix_ms
+            .and_then(DateTime::from_timestamp_millis)
+            .unwrap_or_else(Utc::now);
+        let status =
+            MintTokenStore::status(&req.profile, &req.home, now).map_err(mint_token_err)?;
+        Ok(mint_status_json(&status))
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct MintTokenImportRequest {
+    home: String,
+    profile: Profile,
+    token: String,
+    #[serde(default, rename = "expiresAt")]
+    expires_at: Option<String>,
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_mint_token_import_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    run_envelope(|| {
+        let req: MintTokenImportRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let expiry = match req.expires_at.as_deref() {
+            Some(raw) => {
+                let dt = DateTime::parse_from_rfc3339(raw)
+                    .map(|v| v.with_timezone(&Utc))
+                    .map_err(|_| mint_token_err(MintTokenError::InvalidExpiry))?;
+                Some(dt)
+            }
+            None => None,
+        };
+        let saved = MintTokenStore::import_token(&req.token, &req.profile, expiry, &req.home)
+            .map_err(mint_token_err)?;
+        let st = MintTokenStore::classify_status(&saved, Utc::now());
+        Ok(mint_status_json(&st))
+    })
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_mint_token_delete_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    run_envelope(|| {
+        let req: ProfileRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let deleted = MintTokenStore::delete(&req.profile, &req.home).map_err(mint_token_err)?;
+        Ok(json!({
+            "deleted": deleted,
+            "service": MintTokenStore::service_name(&req.profile),
+        }))
+    })
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_profile_keychain_lookup_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    run_envelope(|| {
+        let req: ProfileRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let lookup = ProfileKeychainItems::lookup(&req.profile, &req.home);
+        let serialize_items = |items: &[claudock_core::ProfileKeychainItem]| -> Vec<Value> {
+            items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "kind": item.kind,
+                        "service": item.service,
+                        "title": item.title(),
+                        "deleteCommand": item.delete_command(),
+                    })
+                })
+                .collect()
+        };
+        Ok(json!({
+            "existing": serialize_items(&lookup.existing),
+            "unchecked": serialize_items(&lookup.unchecked),
+        }))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Credit Ledger FFI Exports
+// ---------------------------------------------------------------------------
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_credit_status_json(request_json: *const c_char) -> *mut c_char {
+    run_envelope(|| {
+        let req: ProfileRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let st = APICreditStore::status(&req.profile, &req.home).map_err(credit_err)?;
+        Ok(json!({
+            "status": st.as_ref().map(credit_status_json),
+        }))
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct CreditSetBalanceRequest {
+    home: String,
+    profile: Profile,
+    amount: String,
+    #[serde(default, rename = "nowUnixMs")]
+    now_unix_ms: Option<i64>,
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_credit_set_balance_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    run_envelope(|| {
+        let req: CreditSetBalanceRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let parsed = APICreditAmount::parse(&req.amount).map_err(credit_err)?;
+        let now = req
+            .now_unix_ms
+            .and_then(DateTime::from_timestamp_millis)
+            .unwrap_or_else(Utc::now);
+        let st = APICreditStore::set_balance(parsed, &req.profile, &req.home, now)
+            .map_err(credit_err)?;
+        Ok(credit_status_json(&st))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Shell Integration FFI Exports
+// ---------------------------------------------------------------------------
+
+/// # Safety
+/// `home` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_shell_status_json(home: *const c_char) -> *mut c_char {
+    run_envelope(|| {
+        let home = read_c_str(home)?;
+        let enabled = ShellIntegration::status(&home).map_err(shell_err)?;
+        Ok(json!(enabled))
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct ShellEnableRequest {
+    home: String,
+    #[serde(rename = "cliPath")]
+    cli_path: String,
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_shell_enable_json(request_json: *const c_char) -> *mut c_char {
+    run_envelope(|| {
+        let req: ShellEnableRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        ShellIntegration::enable(&req.cli_path, &req.home).map_err(shell_err)?;
+        Ok(json!(true))
+    })
+}
+
+/// # Safety
+/// `home` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_shell_disable_json(home: *const c_char) -> *mut c_char {
+    run_envelope(|| {
+        let home = read_c_str(home)?;
+        ShellIntegration::disable(&home).map_err(shell_err)?;
+        Ok(json!(true))
+    })
+}
+
+/// # Safety
+/// `home` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_shell_upgrade_if_enabled_json(
+    home: *const c_char,
+) -> *mut c_char {
+    run_envelope(|| {
+        let home = read_c_str(home)?;
+        let upgraded = ShellIntegration::upgrade_if_enabled(&home).map_err(shell_err)?;
+        Ok(json!(upgraded))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Inference Token Policy FFI Exports
+// ---------------------------------------------------------------------------
+
+/// # Safety
+/// `home` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_require_token_status_json(home: *const c_char) -> *mut c_char {
+    run_envelope(|| {
+        let home = read_c_str(home)?;
+        let required = InferenceTokenPolicy::is_required(&home).map_err(policy_err)?;
+        Ok(json!(required))
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct RequireTokenSetRequest {
+    home: String,
+    required: bool,
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_require_token_set_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    run_envelope(|| {
+        let req: RequireTokenSetRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        InferenceTokenPolicy::set_required(req.required, &req.home).map_err(policy_err)?;
+        Ok(json!(true))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,5 +1002,50 @@ mod tests {
         };
         assert_eq!(cache["ok"]["version"], 1);
         assert!(cache["ok"]["profiles"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ffi_profile_credit_policy_and_shell_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_str().unwrap();
+
+        let add_req = CString::new(json!({"home": home, "name": "work"}).to_string()).unwrap();
+        let added = unsafe { take_json(claudock_profile_add_json(add_req.as_ptr())) };
+        assert_eq!(added["ok"]["command"], "claude-work");
+
+        let rename_req = CString::new(
+            json!({"home": home, "profile": added["ok"], "newName": "studio"}).to_string(),
+        )
+        .unwrap();
+        let renamed = unsafe { take_json(claudock_profile_rename_json(rename_req.as_ptr())) };
+        assert_eq!(renamed["ok"]["command"], "claude-studio");
+
+        let con_req = CString::new(json!({"home": home, "name": "con"}).to_string()).unwrap();
+        let con = unsafe { take_json(claudock_profile_add_console_login_json(con_req.as_ptr())) };
+        assert_eq!(con["ok"]["authKind"], "consoleLogin");
+
+        let set_bal = CString::new(
+            json!({"home": home, "profile": con["ok"], "amount": "187.42"}).to_string(),
+        )
+        .unwrap();
+        let bal = unsafe { take_json(claudock_credit_set_balance_json(set_bal.as_ptr())) };
+        assert_eq!(bal["ok"]["balanceText"], "$187.42");
+
+        let get_bal =
+            CString::new(json!({"home": home, "profile": con["ok"]}).to_string()).unwrap();
+        let got = unsafe { take_json(claudock_credit_status_json(get_bal.as_ptr())) };
+        assert_eq!(got["ok"]["status"]["leftText"], "$187.42");
+
+        let home_c = CString::new(home).unwrap();
+        let pol0 = unsafe { take_json(claudock_require_token_status_json(home_c.as_ptr())) };
+        assert_eq!(pol0["ok"], false);
+        let pol_set = CString::new(json!({"home": home, "required": true}).to_string()).unwrap();
+        let pol1 = unsafe { take_json(claudock_require_token_set_json(pol_set.as_ptr())) };
+        assert_eq!(pol1["ok"], true);
+        let pol2 = unsafe { take_json(claudock_require_token_status_json(home_c.as_ptr())) };
+        assert_eq!(pol2["ok"], true);
+
+        let sh0 = unsafe { take_json(claudock_shell_status_json(home_c.as_ptr())) };
+        assert_eq!(sh0["ok"], false);
     }
 }

@@ -65,6 +65,17 @@ impl CliSandbox {
     }
 
     fn run(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+        self.run_with_stdin(args, extra_env, None)
+    }
+
+    fn run_with_stdin(
+        &self,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+        stdin_bytes: Option<&[u8]>,
+    ) -> Output {
+        use std::io::Write as _;
+        use std::process::Stdio;
         let mut cmd = Command::new(cli_bin());
         cmd.args(args)
             .env_clear()
@@ -73,11 +84,26 @@ impl CliSandbox {
             .env(
                 "CLAUDOCK_CREDENTIAL_STORE",
                 format!("file:{}", self.cred_store_path.display()),
-            );
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
-        cmd.output().expect("run claudock")
+        if let Some(input) = stdin_bytes {
+            cmd.stdin(Stdio::piped());
+            let mut child = cmd.spawn().expect("spawn claudock");
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input)
+                .expect("write stdin");
+            child.wait_with_output().expect("wait claudock")
+        } else {
+            cmd.stdin(Stdio::null());
+            cmd.output().expect("run claudock")
+        }
     }
 }
 
@@ -663,4 +689,383 @@ mod usage_http_e2e {
         let exp_out = String::from_utf8(expired.stdout).unwrap();
         assert!(exp_out.contains("bravo\tPro\t5-hour session\t10.00\t2031-03-04T05:06:07Z\n"));
     }
+}
+
+#[test]
+fn blackbox_profile_crud_all_six_kinds_shell_import_and_tombstones() {
+    let sb = CliSandbox::new();
+    fs::set_permissions(sb.home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Seed ~/.zshrc before first use so bootstrap imports shell wrapper.
+    let imported_dir = make_account_dir(sb.home.path(), "shell-wrapped");
+    fs::write(
+        sb.home.path().join(".zshrc"),
+        format!("alias claude-legacy='CLAUDE_CONFIG_DIR={imported_dir} claude'\n"),
+    )
+    .unwrap();
+
+    // 1. Add subscription, api-key, console, endpoint, vertex, and codex profiles.
+    let add_sub = sb.run(&["profile", "add", "work"], &[]);
+    assert_eq!(add_sub.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&add_sub.stdout).contains("Added work."));
+
+    let api_secret = "sk-ant-api03-e2e_secret_console_key_999";
+    let add_key = sb.run_with_stdin(
+        &["profile", "add", "billing", "--api-key"],
+        &[],
+        Some(format!("export ANTHROPIC_API_KEY='{api_secret}'\n").as_bytes()),
+    );
+    assert_eq!(add_key.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&add_key.stdout).contains(api_secret));
+    assert!(!String::from_utf8_lossy(&add_key.stderr).contains(api_secret));
+
+    let add_console = sb.run(&["profile", "add", "team", "--console"], &[]);
+    assert_eq!(add_console.status.code(), Some(0));
+
+    let ep_secret = "ds-e2e-endpoint-secret-key-888";
+    let add_ep = sb.run_with_stdin(
+        &[
+            "profile",
+            "add",
+            "deepseek",
+            "--endpoint",
+            "HTTPS://API.DeepSeek.COM/anthropic/",
+            "--model",
+            "deepseek-flash[1m]",
+            "--behaves-as",
+            "claude-sonnet-4-6",
+        ],
+        &[],
+        Some(format!("{ep_secret}\n").as_bytes()),
+    );
+    assert_eq!(add_ep.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&add_ep.stdout).contains(ep_secret));
+
+    let add_vx = sb.run(
+        &[
+            "profile",
+            "add",
+            "gcp",
+            "--vertex",
+            "--project",
+            "my-gcp-project",
+            "--region",
+            "us-east5",
+        ],
+        &[],
+    );
+    assert_eq!(add_vx.status.code(), Some(0));
+
+    let add_cx = sb.run(&["profile", "add", "ops", "--codex"], &[]);
+    assert_eq!(add_cx.status.code(), Some(0));
+
+    // Explicit --directory import stays untouched (no symlinks created inside it).
+    let explicit_dir = make_account_dir(sb.home.path(), "explicit-import");
+    let add_explicit = sb.run(
+        &["profile", "add", "ext", "--directory", &explicit_dir],
+        &[],
+    );
+    assert_eq!(add_explicit.status.code(), Some(0));
+    assert!(!Path::new(&explicit_dir).join("projects").exists());
+
+    // 2. Verify profile list shows all kinds + shell-bootstrapped `legacy`.
+    let listed = sb.run(&["profile", "list"], &[]);
+    assert_eq!(listed.status.code(), Some(0));
+    let list_out = String::from_utf8(listed.stdout).unwrap();
+    assert!(list_out.contains("legacy\tclaude-legacy\timported\t"));
+    assert!(list_out.contains("work\tclaude-work\tmanaged\t"));
+    assert!(list_out.contains("billing\tclaude-billing\tapi-key\t"));
+    assert!(list_out.contains("team\tclaude-team\tconsole-login\t"));
+    assert!(list_out.contains("deepseek\tclaude-deepseek\tendpoint\t"));
+    assert!(
+        list_out.contains("api.deepseek.com · deepseek-flash[1m] · behaves as claude-sonnet-4-6")
+    );
+    assert!(list_out.contains("gcp\tclaude-gcp\tvertex\t"));
+    assert!(list_out.contains("my-gcp-project · us-east5"));
+    assert!(list_out.contains("ops\tcodex-ops\tcodex\t"));
+
+    // 3. set-endpoint display and update (clearing behaves-as with `none`).
+    let show_ep = sb.run(&["profile", "set-endpoint", "deepseek"], &[]);
+    assert_eq!(show_ep.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&show_ep.stdout).contains("behaves as claude-sonnet-4-6"));
+
+    let upd_ep = sb.run(
+        &[
+            "profile",
+            "set-endpoint",
+            "deepseek",
+            "--model",
+            "deepseek-reasoner",
+            "--behaves-as",
+            "none",
+        ],
+        &[],
+    );
+    assert_eq!(upd_ep.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&upd_ep.stdout).contains("deepseek-reasoner"));
+    assert!(!String::from_utf8_lossy(&upd_ep.stdout).contains("behaves as"));
+
+    // 4. Rename preserves directory and UUID; remove lists retained Keychain item & writes tombstone.
+    let ren = sb.run(&["profile", "rename", "work", "studio"], &[]);
+    assert_eq!(ren.status.code(), Some(0));
+
+    let rm_billing = sb.run(&["profile", "remove", "billing"], &[]);
+    assert_eq!(rm_billing.status.code(), Some(0));
+    let rm_out = String::from_utf8(rm_billing.stdout).unwrap();
+    assert!(rm_out.contains("Credentials left in Keychain."));
+    assert!(rm_out.contains("Claudock Console API key"));
+    assert!(rm_out.contains("security delete-generic-password -s 'Claudock-apikey-"));
+    assert!(rm_out.contains("Config folder: '"));
+
+    // Remove legacy and verify import-shell respects tombstone (does NOT re-import legacy).
+    let rm_legacy = sb.run(&["profile", "remove", "legacy"], &[]);
+    assert_eq!(rm_legacy.status.code(), Some(0));
+    let fresh_dir = make_account_dir(sb.home.path(), "shell-fresh");
+    fs::write(
+        sb.home.path().join(".zshrc"),
+        format!(
+            "alias claude-legacy='CLAUDE_CONFIG_DIR={imported_dir} claude'\nalias claude-fresh='CLAUDE_CONFIG_DIR={fresh_dir} claude'\n"
+        ),
+    )
+    .unwrap();
+    let imp = sb.run(&["profile", "import-shell"], &[]);
+    assert_eq!(imp.status.code(), Some(0));
+    let after_imp = String::from_utf8(sb.run(&["profile", "list"], &[]).stdout).unwrap();
+    assert!(!after_imp.contains("claude-legacy"));
+    assert!(after_imp.contains("claude-fresh"));
+}
+
+#[test]
+fn blackbox_secrets_stdin_only_tokens_and_console_switch() {
+    let sb = CliSandbox::new();
+    fs::set_permissions(sb.home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(
+        sb.run(&["profile", "add", "sub"], &[]).status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        sb.run(&["profile", "add", "org", "--console"], &[])
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // Argv secret rejection (never echoes secret!).
+    let leaked_arg = "sk-ant-api03-MUST_NOT_ECHO_123";
+    let bad1 = sb.run(&["profile", "add", leaked_arg], &[]);
+    assert_eq!(bad1.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&bad1.stderr).contains(leaked_arg));
+
+    let bad2 = sb.run(&["profile", "set-key", "org", leaked_arg], &[]);
+    assert_eq!(bad2.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&bad2.stderr).contains(leaked_arg));
+
+    let bad3 = sb.run(&["profile", "set-token", "sub", "sk-ant-oat01-nope"], &[]);
+    assert_eq!(bad3.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&bad3.stderr).contains("sk-ant-oat01-nope"));
+
+    // set-key switches consoleLogin -> apiKey and prints retained Console sign-in notice.
+    let new_key = "sk-ant-api03-switched_key_456";
+    let sw = sb.run_with_stdin(
+        &["profile", "set-key", "org"],
+        &[],
+        Some(format!("{new_key}\n").as_bytes()),
+    );
+    assert_eq!(sw.status.code(), Some(0));
+    let sw_out = String::from_utf8(sw.stdout).unwrap();
+    assert!(sw_out.contains("now uses it instead of its Console account sign-in"));
+    assert!(!sw_out.contains(new_key));
+
+    // set-token -> profile tokens -> clear-token round-trip.
+    let tok = "sk-ant-oat01-e2e_inference_token_777";
+    let st = sb.run_with_stdin(
+        &["profile", "set-token", "sub", "--expires", "2031-12-31"],
+        &[],
+        Some(format!("export CLAUDE_CODE_OAUTH_TOKEN=\"{tok}\"\n").as_bytes()),
+    );
+    assert_eq!(st.status.code(), Some(0));
+    let st_out = String::from_utf8(st.stdout).unwrap();
+    assert!(st_out.contains("2031-12-31T00:00:00Z"));
+    assert!(!st_out.contains(tok));
+
+    let toks = sb.run(&["profile", "tokens"], &[]);
+    assert_eq!(toks.status.code(), Some(0));
+    let toks_out = String::from_utf8(toks.stdout).unwrap();
+    let toks_err = String::from_utf8(toks.stderr).unwrap();
+    assert!(toks_out.contains("sub\tpasted-unverified\t2031-12-31T00:00:00Z\n"));
+    assert!(toks_out.contains("org\tn/a\t-\n"));
+    assert!(toks_err.contains("require-token: off"));
+    assert!(!toks_out.contains(tok));
+
+    let clr = sb.run(&["profile", "clear-token", "sub"], &[]);
+    assert_eq!(clr.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&clr.stdout).contains("Deleted the inference token"));
+
+    let toks_after = sb.run(&["profile", "tokens"], &[]);
+    assert!(String::from_utf8_lossy(&toks_after.stdout).contains("sub\tnone\t-\n"));
+}
+
+#[test]
+fn blackbox_credit_usage_available_policy_and_shell_zsh_exec() {
+    let sb = CliSandbox::new();
+    fs::set_permissions(sb.home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Set up consoleLogin (with orgName, no credit yet), apiKey (with credit), vertex (with credit).
+    assert_eq!(
+        sb.run(&["profile", "add", "orglogin", "--console"], &[])
+            .status
+            .code(),
+        Some(0)
+    );
+    let key_out = sb.run_with_stdin(
+        &["profile", "add", "console1", "--api-key"],
+        &[],
+        Some(b"sk-ant-api03-credit_key_123\n"),
+    );
+    assert_eq!(key_out.status.code(), Some(0));
+    assert_eq!(
+        sb.run(
+            &[
+                "profile",
+                "add",
+                "vx1",
+                "--vertex",
+                "--project",
+                "my-gcp-project",
+                "--region",
+                "us-east5",
+            ],
+            &[],
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+
+    // Write organizationName for orglogin so `usage` includes it in skip message.
+    let list_out = String::from_utf8(sb.run(&["profile", "list"], &[]).stdout).unwrap();
+    let org_dir = list_out
+        .lines()
+        .find(|l| l.starts_with("orglogin\t"))
+        .unwrap()
+        .split('\t')
+        .nth(3)
+        .unwrap();
+    fs::write(
+        Path::new(org_dir).join(".claude.json"),
+        r#"{"oauthAccount":{"organizationName":"Acme\u202E Corp"}}"#,
+    )
+    .unwrap();
+
+    // Set credit for console1 ($187.42) and vx1 ($50.00).
+    let sc1 = sb.run(&["profile", "set-credit", "console1", "187.42"], &[]);
+    assert_eq!(sc1.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&sc1.stdout).contains("$187.42"));
+
+    let sc2 = sb.run(&["profile", "set-credit", "vx1", "50"], &[]);
+    assert_eq!(sc2.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&sc2.stdout).contains("$50.00"));
+
+    // Disable default subscription profile's discovery so usage only checks our profiles cleanly.
+    let profiles_path = sb.claudock_dir().join("profiles.json");
+    let mut reg: Value = serde_json::from_slice(&fs::read(&profiles_path).unwrap()).unwrap();
+    for p in reg["profiles"].as_array_mut().unwrap() {
+        if p["command"] == "claude" {
+            p["configDirectory"] = json!("");
+            p["discoveryNote"] = json!("Needs import");
+        }
+    }
+    fs::write(&profiles_path, serde_json::to_vec_pretty(&reg).unwrap()).unwrap();
+
+    // `usage` prints Console API and Vertex AI credit rows + org name for orglogin!
+    let u = sb.run(&["usage"], &[]);
+    assert_eq!(u.status.code(), Some(0));
+    let u_out = String::from_utf8(u.stdout).unwrap();
+    let u_err = String::from_utf8(u.stderr).unwrap();
+    assert!(u_out.contains("console1\tConsole API\tCredit · $187.42 of $187.42 left\t0.00\t-\n"));
+    assert!(u_out.contains("vx1\tVertex AI\tCredit · $50.00 of $50.00 left\t0.00\t-\n"));
+    assert!(
+        u_err.contains(
+            "Console login · Acme Corp is billed per token and has no subscription limits"
+        )
+    );
+
+    // `available` lists console1 & vx1 with Credit!
+    let av = sb.run(&["available"], &[]);
+    assert_eq!(av.status.code(), Some(0));
+    let av_out = String::from_utf8(av.stdout).unwrap();
+    assert!(av_out.contains("console1\tapi-key\tConsole API\t$187.42\tCredit\t-\n"));
+    assert!(av_out.contains("vx1\tvertex\tVertex AI\t$50.00\tCredit\t-\n"));
+
+    // `require-token on|off|status` plist round-trip preserving unrelated keys.
+    let prefs_dir = sb.home.path().join("Library/Preferences");
+    fs::create_dir_all(&prefs_dir).unwrap();
+    let prefs_file = prefs_dir.join("io.github.claudeusage.ClaudeUsage.plist");
+    fs::write(
+        &prefs_file,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>otherKey</key><string>keepMe</string></dict></plist>\n",
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(sb.run(&["require-token", "status"], &[]).stdout).unwrap(),
+        "off\n"
+    );
+    assert_eq!(sb.run(&["require-token", "on"], &[]).status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(sb.run(&["require-token", "status"], &[]).stdout).unwrap(),
+        "on\n"
+    );
+    assert!(fs::read_to_string(&prefs_file).unwrap().contains("keepMe"));
+    assert_eq!(
+        sb.run(&["require-token", "off"], &[]).status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        String::from_utf8(sb.run(&["require-token", "status"], &[]).stdout).unwrap(),
+        "off\n"
+    );
+    assert!(fs::read_to_string(&prefs_file).unwrap().contains("keepMe"));
+
+    // `shell enable|status|profile-names|disable` + real zsh execution sourcing init.zsh!
+    assert_eq!(
+        String::from_utf8(sb.run(&["shell", "status"], &[]).stdout).unwrap(),
+        "disabled\n"
+    );
+    assert_eq!(sb.run(&["shell", "enable"], &[]).status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(sb.run(&["shell", "status"], &[]).stdout).unwrap(),
+        "enabled\n"
+    );
+    let pnames = sb.run(&["shell", "profile-names"], &[]);
+    assert_eq!(pnames.status.code(), Some(0));
+    let pnames_out = String::from_utf8(pnames.stdout).unwrap();
+    assert!(pnames_out.starts_with("claudock-profile-names-v1\n"));
+    assert!(pnames_out.contains("claude-console1\n"));
+    assert!(pnames_out.contains("claude-vx1\n"));
+
+    // Source the generated ~/.config/claudock/init.zsh in a real zsh and confirm functions exist!
+    let zsh_check = Command::new("/bin/zsh")
+        .args([
+            "-f",
+            "-c",
+            "source \"$HOME/.config/claudock/init.zsh\" && typeset -f claudock claude-console1 claude-vx1",
+        ])
+        .env("HOME", sb.home.path())
+        .output()
+        .expect("run zsh");
+    assert!(
+        zsh_check.status.success(),
+        "zsh check failed: {}",
+        String::from_utf8_lossy(&zsh_check.stderr)
+    );
+    let zsh_out = String::from_utf8_lossy(&zsh_check.stdout);
+    assert!(zsh_out.contains("claude-console1 ()"));
+    assert!(zsh_out.contains("claude-vx1 ()"));
+
+    assert_eq!(sb.run(&["shell", "disable"], &[]).status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(sb.run(&["shell", "status"], &[]).stdout).unwrap(),
+        "disabled\n"
+    );
 }

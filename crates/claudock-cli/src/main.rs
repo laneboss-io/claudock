@@ -1,26 +1,99 @@
-use chrono::{DateTime, Local, SecondsFormat, Utc};
+use chrono::{DateTime, Local, NaiveDate, SecondsFormat, Utc};
 use claudock_core::{
-    AccountAvailability, CredentialStore, EndpointConfiguration, MonitorError, Profile,
-    ProfileAuthKind, ProfileStore, UsageClient, UsageFetcher, UsageReading, UsageResult, VERSION,
+    APICreditAmount, APICreditError, APICreditStatus, APICreditStore, APIKeyStore,
+    AccountAvailability, ConsoleAPIKey, ConsoleLogin, CredentialStore, CreditDecimal,
+    EndpointAPIKey, EndpointConfiguration, EndpointKeyStore, InferenceTokenPolicy, MintTokenStore,
+    MonitorError, Profile, ProfileAuthKind, ProfileKeychainItems, ProfileManager, ProfileStore,
+    ShellIntegration, UsageClient, UsageFetcher, UsageReading, UsageResult, VERSION,
+    VertexConfiguration, is_control_or_format, shell_quote,
 };
 use serde_json::{Value, json};
 use std::cmp::Ordering;
 use std::env;
-use std::io::{self, Write};
-use std::path::PathBuf;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 const DEFAULT_MAX_AGE_SECS: u64 = 180;
 const MAX_ALLOWED_MAX_AGE_SECS: u64 = 86_400;
 const LOCK_WAIT_SECS: u64 = 30;
+const SECRET_INPUT_LIMIT: usize = 4096;
 
 enum Command {
     Help,
     Version,
+    RemovedAuto,
     ProfileList,
-    Usage { max_age_secs: u64, json: bool },
-    Available { max_age_secs: u64, names_only: bool },
+    ProfileImportShell,
+    ProfileAdd {
+        name: String,
+        directory: Option<String>,
+    },
+    ProfileAddApiKey {
+        name: String,
+        directory: Option<String>,
+    },
+    ProfileAddConsoleLogin {
+        name: String,
+        directory: Option<String>,
+    },
+    ProfileAddVertex {
+        name: String,
+        vertex: VertexConfiguration,
+        directory: Option<String>,
+    },
+    ProfileAddEndpoint {
+        name: String,
+        endpoint: EndpointConfiguration,
+    },
+    ProfileAddCodex {
+        name: String,
+        directory: Option<String>,
+    },
+    ProfileRename {
+        selector: String,
+        new_name: String,
+    },
+    ProfileRemove {
+        selector: String,
+    },
+    ProfileSetKey {
+        selector: String,
+    },
+    ProfileSetEndpoint {
+        selector: String,
+        url: Option<String>,
+        model: Option<String>,
+        /// `None` = unchanged, `Some(None)` = clear (`none`), `Some(Some(id))` = set.
+        behaves_as: Option<Option<String>>,
+    },
+    ProfileSetCredit {
+        selector: String,
+        amount: CreditDecimal,
+    },
+    ProfileSetToken {
+        selector: String,
+        expires: Option<DateTime<Utc>>,
+    },
+    ProfileClearToken {
+        selector: String,
+    },
+    ProfileTokens,
+    ShellEnable,
+    ShellDisable,
+    ShellStatus,
+    ShellProfileNames,
+    RequireToken(Option<bool>),
+    Usage {
+        max_age_secs: u64,
+        json: bool,
+    },
+    Available {
+        max_age_secs: u64,
+        names_only: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -46,6 +119,14 @@ fn run(args: &[String]) -> Result<ExitCode, (u8, String)> {
             println!("Claudock {VERSION}");
             Ok(ExitCode::SUCCESS)
         }
+        Command::RemovedAuto => {
+            let mut err = io::stderr().lock();
+            let _ = writeln!(
+                err,
+                "Claudock Auto has been removed. Use 'claudock run PROFILE' to start Claude with a specific profile."
+            );
+            Ok(ExitCode::from(2))
+        }
         Command::ProfileList => {
             let home = home_dir().map_err(|m| (1u8, m))?;
             let profiles = ProfileStore::load(&home).map_err(|e| (1u8, e.to_string()))?;
@@ -66,6 +147,414 @@ fn run(args: &[String]) -> Result<ExitCode, (u8, String)> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::ProfileImportShell => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            let profiles =
+                ProfileManager::import_shell_profiles(&home).map_err(|e| (1u8, e.to_string()))?;
+            println!(
+                "Imported shell configuration. {} profiles are available. Original shell files were preserved.",
+                profiles.len()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ProfileAdd { name, directory } => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            let profile = ProfileManager::add(&name, directory.as_deref(), &home)
+                .map_err(|e| (1u8, e.to_string()))?;
+            println!(
+                "Added {}. Sign in with: claudock profile login {}",
+                profile.name(),
+                profile.name()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ProfileAddApiKey { name, directory } => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            let raw = read_secret_input("Console API key: ").map_err(|m| (1u8, m))?;
+            let key = ConsoleAPIKey::parse(&raw).map_err(|e| (1u8, e.to_string()))?;
+            let profile = ProfileManager::add_api_key(&name, &key, directory.as_deref(), &home)
+                .map_err(|e| (1u8, e.to_string()))?;
+            println!(
+                "Added {} with its Console API key saved in Keychain. Start it with: claudock run {}",
+                profile.name(),
+                profile.name()
+            );
+            println!("The first interactive launch asks whether to use the API key; choose Yes.");
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ProfileAddConsoleLogin { name, directory } => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            let profile = ProfileManager::add_console_login(&name, directory.as_deref(), &home)
+                .map_err(|e| (1u8, e.to_string()))?;
+            println!(
+                "Added {}. Sign in to its Anthropic Console account in your browser. If sign-in does not finish, sign in later with: claudock profile login {}",
+                profile.name(),
+                profile.name()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ProfileAddVertex {
+            name,
+            vertex,
+            directory,
+        } => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            let project = vertex.project.clone();
+            let region = vertex.region.clone();
+            let profile = ProfileManager::add_vertex(&name, vertex, directory.as_deref(), &home)
+                .map_err(|e| (1u8, e.to_string()))?;
+            println!(
+                "Added {} for Google Cloud project {project}, region {region}. Authenticate with Google Application Default Credentials, then run: claudock run {}",
+                profile.name(),
+                profile.name()
+            );
+            println!(
+                "Set a local estimated budget with: claudock profile set-credit {} AMOUNT",
+                profile.name()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ProfileAddEndpoint { name, endpoint } => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            let raw = read_secret_input("Endpoint API key: ").map_err(|m| (1u8, m))?;
+            let key = EndpointAPIKey::parse(&raw).map_err(|e| (1u8, e.to_string()))?;
+            let host = endpoint.host();
+            let model = endpoint.model.clone();
+            let profile = ProfileManager::add_endpoint(&name, endpoint, &key, &home)
+                .map_err(|e| (1u8, e.to_string()))?;
+            println!(
+                "Added {} for the third-party endpoint {host}, pinned to the model {model}, with its key saved in Keychain. Start it with: claudock run {}",
+                profile.name(),
+                profile.name()
+            );
+            println!(
+                "Its first interactive launch asks whether you trust the folder. If Claude Code asks to make auto mode your default permission mode, choose No: the answer would change the settings every profile shares."
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ProfileAddCodex { name, directory } => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            let profile = ProfileManager::add_codex(&name, directory.as_deref(), &home)
+                .map_err(|e| (1u8, e.to_string()))?;
+            println!(
+                "Added {} with its own CODEX_HOME directory: {}",
+                profile.name(),
+                field(&profile.config_directory)
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ProfileRename { selector, new_name } => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            let profile = resolve_profile(&selector, &home)?;
+            let renamed = ProfileManager::rename(&profile, &new_name, &home)
+                .map_err(|e| (1u8, e.to_string()))?;
+            println!(
+                "Renamed to {}. Claude data and login were preserved.",
+                renamed.name()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ProfileRemove { selector } => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            let profile = resolve_profile(&selector, &home)?;
+            ProfileManager::remove(&profile, &home).map_err(|e| (1u8, e.to_string()))?;
+            match profile.auth_kind {
+                ProfileAuthKind::ApiKey => println!(
+                    "Removed {selector} from Claudock. Claude data, its Console API key, and your own shell commands were preserved."
+                ),
+                ProfileAuthKind::ConsoleLogin => println!(
+                    "Removed {selector} from Claudock. Claude data, its Console sign-in, and your own shell commands were preserved."
+                ),
+                ProfileAuthKind::Subscription => println!(
+                    "Removed {selector} from Claudock. Claude data, credentials, and your own shell commands were preserved."
+                ),
+                ProfileAuthKind::Endpoint => println!(
+                    "Removed {selector} from Claudock. Claude data, its endpoint key, and your own shell commands were preserved."
+                ),
+                ProfileAuthKind::Vertex => println!(
+                    "Removed {selector} from Claudock. Claude data and Google credentials were preserved."
+                ),
+                ProfileAuthKind::Codex => println!(
+                    "Removed {selector} from Claudock. Profile data, credentials, and your own shell commands were preserved."
+                ),
+            }
+            print_leftovers(&profile, &home);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ProfileSetKey { selector } => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            let profile = resolve_profile(&selector, &home)?;
+            if profile.auth_kind.is_endpoint() {
+                let raw = read_secret_input("Endpoint API key: ").map_err(|m| (1u8, m))?;
+                let key = EndpointAPIKey::parse(&raw).map_err(|e| (1u8, e.to_string()))?;
+                EndpointKeyStore::save(&key, &profile, &home).map_err(|e| (1u8, e.to_string()))?;
+                println!(
+                    "Saved a new endpoint key for {} in Keychain.",
+                    profile.name()
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            if !profile.auth_kind.is_console() {
+                return Err((
+                    1u8,
+                    format!(
+                        "'{}' is a Claude subscription profile. Only profiles added with 'claudock profile add NAME --api-key', '--console', or '--endpoint URL --model MODEL' use a key.",
+                        profile.name()
+                    ),
+                ));
+            }
+            let raw = read_secret_input("Console API key: ").map_err(|m| (1u8, m))?;
+            let key = ConsoleAPIKey::parse(&raw).map_err(|e| (1u8, e.to_string()))?;
+            if profile.auth_kind == ProfileAuthKind::ApiKey {
+                APIKeyStore::save(&key, &profile, &home).map_err(|e| (1u8, e.to_string()))?;
+                println!(
+                    "Saved a new Console API key for {} in Keychain.",
+                    profile.name()
+                );
+            } else {
+                let switched = ProfileManager::set_auth_kind(
+                    ProfileAuthKind::ApiKey,
+                    &profile,
+                    &home,
+                    |switched| {
+                        APIKeyStore::save(&key, switched, &home)?;
+                        Ok(())
+                    },
+                )
+                .map_err(|e| (1u8, e.to_string()))?;
+                let service = shell_quote(&ConsoleLogin::keychain_service(&switched));
+                println!(
+                    "Saved a Console API key for {} in Keychain; {} now uses it instead of its Console account sign-in.",
+                    switched.name(),
+                    switched.name()
+                );
+                println!(
+                    "Claude Code's key from that sign-in stays in Keychain, unused, under service {service}. To delete it: security delete-generic-password -s {service}"
+                );
+                println!(
+                    "To switch back, sign in again with: claudock profile login {} --console",
+                    switched.name()
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ProfileSetEndpoint {
+            selector,
+            url,
+            model,
+            behaves_as,
+        } => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            let profile = resolve_profile(&selector, &home)?;
+            let Some(current) = profile
+                .endpoint
+                .as_ref()
+                .filter(|_| profile.auth_kind.is_endpoint())
+            else {
+                return Err((
+                    1u8,
+                    format!(
+                        "'{}' is not a third-party endpoint profile. Add one with: claudock profile add NAME --endpoint URL --model MODEL",
+                        profile.name()
+                    ),
+                ));
+            };
+            if url.is_none() && model.is_none() && behaves_as.is_none() {
+                let suffix = current
+                    .behaves_as
+                    .as_deref()
+                    .map(|b| format!(", which behaves as {b}."))
+                    .unwrap_or_else(|| ".".to_owned());
+                println!(
+                    "{} uses the third-party endpoint {} with the model {}{suffix}",
+                    profile.name(),
+                    current.base_url,
+                    current.model
+                );
+                println!(
+                    "Change them with: claudock profile set-endpoint {} [--endpoint URL] [--model MODEL] [--behaves-as CATALOG_MODEL|none]",
+                    profile.name()
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            let next_behaves = match behaves_as {
+                Some(explicit) => explicit,
+                None => current.behaves_as.clone(),
+            };
+            let next_ep = EndpointConfiguration::new(
+                url.as_deref().unwrap_or(&current.base_url),
+                model.as_deref().unwrap_or(&current.model),
+                next_behaves.as_deref(),
+            )
+            .map_err(|e| (1u8, e.to_string()))?;
+            let changed = ProfileManager::set_endpoint(next_ep, &profile, &home)
+                .map_err(|e| (1u8, e.to_string()))?;
+            let ep = changed.endpoint.as_ref().unwrap();
+            let suffix = ep
+                .behaves_as
+                .as_deref()
+                .map(|b| format!(", which behaves as {b}"))
+                .unwrap_or_default();
+            println!(
+                "{} now uses {} with the model {}{suffix}. Its key was kept.",
+                changed.name(),
+                ep.base_url,
+                ep.model
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ProfileSetCredit { selector, amount } => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            let profile = resolve_profile(&selector, &home)?;
+            if !profile.auth_kind.tracks_credit() {
+                let err = if profile.auth_kind.is_endpoint() {
+                    APICreditError::EndpointProfile(profile.name())
+                } else {
+                    APICreditError::SubscriptionProfile(profile.name())
+                };
+                return Err((1u8, err.to_string()));
+            }
+            let credit = APICreditStore::set_balance(amount, &profile, &home, Utc::now())
+                .map_err(|e| (1u8, e.to_string()))?;
+            if profile.auth_kind == ProfileAuthKind::Vertex {
+                println!(
+                    "Set {}'s local Vertex budget to {}. This estimate counts reported costs from Claudock sessions on this Mac; it does not enforce a Google Cloud quota or spending cap.",
+                    profile.name(),
+                    credit.balance_text()
+                );
+            } else {
+                println!(
+                    "Set {}'s Console credit to {} as of {}. 'claudock usage' shows what is left after the Claude Code sessions Claudock starts on this Mac; set it again from the Console balance any time.",
+                    profile.name(),
+                    credit.balance_text(),
+                    credit.as_of.to_rfc3339_opts(SecondsFormat::Secs, true)
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ProfileSetToken { selector, expires } => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            let profile = resolve_token_profile(&selector, &home)?;
+            let raw = read_secret_input("Inference token: ").map_err(|m| (1u8, m))?;
+            let token = MintTokenStore::import_token(&raw, &profile, expires, &home)
+                .map_err(|e| (1u8, e.to_string()))?;
+            let exp_text = token
+                .expires_at
+                .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true))
+                .unwrap_or_else(|| "unknown".to_owned());
+            println!(
+                "Saved an inference token for {} in Keychain; 'claudock run {}' uses it. Expires: {exp_text}. Its account is not verified.",
+                profile.name(),
+                profile.name()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ProfileClearToken { selector } => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            let profile = resolve_token_profile(&selector, &home)?;
+            let deleted =
+                MintTokenStore::delete(&profile, &home).map_err(|e| (1u8, e.to_string()))?;
+            if !deleted {
+                return Err((
+                    1u8,
+                    format!("No inference token is saved for '{}'.", profile.name()),
+                ));
+            }
+            println!(
+                "Deleted the inference token saved for {} from Keychain (service {}). Claude Code's own login was not touched.",
+                profile.name(),
+                MintTokenStore::service_name(&profile)
+            );
+            let required = InferenceTokenPolicy::is_required(&home).unwrap_or(false);
+            if required {
+                println!(
+                    "Claudock requires an inference token to launch, so 'claudock run {}' is refused until you save one: claudock profile setup-token {}, then pbpaste | claudock profile set-token {}.",
+                    profile.name(),
+                    profile.name(),
+                    profile.name()
+                );
+            } else {
+                println!(
+                    "'claudock run {}' now starts Claude with the profile's normal login.",
+                    profile.name()
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ProfileTokens => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            let profiles = ProfileStore::load(&home).map_err(|e| (1u8, e.to_string()))?;
+            let now = Utc::now();
+            let mut out = io::stdout().lock();
+            let _ = writeln!(out, "PROFILE\tTOKEN_STATUS\tEXPIRES_UTC");
+            for profile in &profiles {
+                let (status, expires) = MintTokenStore::cli_status(profile, &home, now);
+                let line = [field(&profile.name()), field(status), field(&expires)].join("\t");
+                let _ = writeln!(out, "{line}");
+            }
+            drop(out);
+            let required = InferenceTokenPolicy::is_required(&home).unwrap_or(false);
+            let mut err = io::stderr().lock();
+            let _ = writeln!(
+                err,
+                "require-token: {}",
+                if required { "on" } else { "off" }
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ShellEnable => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            let exe = current_executable().map_err(|m| (1u8, m))?;
+            ShellIntegration::enable(&exe, &home).map_err(|e| (1u8, e.to_string()))?;
+            println!(
+                "Claudock shell integration enabled. Open a new Terminal tab to use 'claudock' and managed 'claude-NAME' shortcuts."
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ShellDisable => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            ShellIntegration::disable(&home).map_err(|e| (1u8, e.to_string()))?;
+            println!("Claudock shell integration disabled. Open a new Terminal tab to unload it.");
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ShellStatus => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            let enabled = ShellIntegration::status(&home).map_err(|e| (1u8, e.to_string()))?;
+            println!("{}", if enabled { "enabled" } else { "disabled" });
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ShellProfileNames => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            let names = ShellIntegration::profile_names(&home).map_err(|e| (1u8, e.to_string()))?;
+            let mut out = io::stdout().lock();
+            let _ = writeln!(out, "claudock-profile-names-v1");
+            for name in names {
+                let _ = writeln!(out, "{name}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::RequireToken(Some(required)) => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            InferenceTokenPolicy::set_required(required, &home)
+                .map_err(|e| (1u8, e.to_string()))?;
+            if required {
+                println!(
+                    "Claudock now requires an inference token to launch subscription profiles; it no longer falls back to their normal login."
+                );
+            } else {
+                println!(
+                    "Claudock no longer requires an inference token; subscription profiles without one launch with their normal login."
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::RequireToken(None) => {
+            let home = home_dir().map_err(|m| (1u8, m))?;
+            let required =
+                InferenceTokenPolicy::is_required(&home).map_err(|e| (1u8, e.to_string()))?;
+            println!("{}", if required { "on" } else { "off" });
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Usage { max_age_secs, json } => {
             let home = home_dir().map_err(|m| (1u8, m))?;
             run_usage(&home, Duration::from_secs(max_age_secs), json)
@@ -79,6 +568,10 @@ fn run(args: &[String]) -> Result<ExitCode, (u8, String)> {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Argument Parsing (strict validation, never echoes credentials)
+// ---------------------------------------------------------------------------
 
 fn parse_command(args: &[String]) -> Result<Command, String> {
     let Some(first) = args.first().map(String::as_str) else {
@@ -99,17 +592,352 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
                 Err("Use 'claudock version'.".to_owned())
             }
         }
-        "profile" => {
-            if args.len() == 2 && args[1] == "list" {
-                Ok(Command::ProfileList)
+        "auto" => Ok(Command::RemovedAuto),
+        "usage" => parse_usage_args(&args[1..]),
+        "available" => parse_available_args(&args[1..]),
+        "require-token" => {
+            if args.len() == 2 {
+                match args[1].as_str() {
+                    "on" => Ok(Command::RequireToken(Some(true))),
+                    "off" => Ok(Command::RequireToken(Some(false))),
+                    "status" => Ok(Command::RequireToken(None)),
+                    _ => Err("Unknown command or unexpected arguments.".to_owned()),
+                }
             } else {
                 Err("Unknown command or unexpected arguments.".to_owned())
             }
         }
-        "usage" => parse_usage_args(&args[1..]),
-        "available" => parse_available_args(&args[1..]),
+        "shell" => {
+            if args.len() == 2 {
+                match args[1].as_str() {
+                    "enable" => Ok(Command::ShellEnable),
+                    "disable" => Ok(Command::ShellDisable),
+                    "status" => Ok(Command::ShellStatus),
+                    "profile-names" => Ok(Command::ShellProfileNames),
+                    _ => Err("Unknown command or unexpected arguments.".to_owned()),
+                }
+            } else {
+                Err("Unknown command or unexpected arguments.".to_owned())
+            }
+        }
+        "profile" => parse_profile_args(&args[1..]),
         _ => Err("Unknown command or unexpected arguments.".to_owned()),
     }
+}
+
+fn parse_profile_args(args: &[String]) -> Result<Command, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err("Unknown command or unexpected arguments.".to_owned());
+    };
+    match sub {
+        "list" if args.len() == 1 => Ok(Command::ProfileList),
+        "import-shell" if args.len() == 1 => Ok(Command::ProfileImportShell),
+        "tokens" if args.len() == 1 => Ok(Command::ProfileTokens),
+        "add" if args.len() >= 2 => parse_profile_add(&args[1], &args[2..]),
+        "rename" if args.len() == 3 => Ok(Command::ProfileRename {
+            selector: parse_selector(&args[1])?,
+            new_name: parse_new_name(&args[2])?,
+        }),
+        "remove" if args.len() == 2 => Ok(Command::ProfileRemove {
+            selector: parse_selector(&args[1])?,
+        }),
+        "set-key" if args.len() == 2 => Ok(Command::ProfileSetKey {
+            selector: parse_selector(&args[1])?,
+        }),
+        "set-key" if args.len() > 2 => Err(
+            "The key is read from standard input, never from arguments.".to_owned(),
+        ),
+        "set-endpoint" if args.len() >= 2 => parse_set_endpoint(&args[1], &args[2..]),
+        "set-credit" if args.len() == 3 => Ok(Command::ProfileSetCredit {
+            selector: parse_selector(&args[1])?,
+            amount: APICreditAmount::parse(&args[2]).map_err(|e| e.to_string())?,
+        }),
+        "set-credit" if args.len() != 3 => Err(
+            "profile set-credit takes a profile name and an amount in US dollars: claudock profile set-credit NAME AMOUNT."
+                .to_owned(),
+        ),
+        "set-token" if args.len() == 2 => Ok(Command::ProfileSetToken {
+            selector: parse_selector(&args[1])?,
+            expires: None,
+        }),
+        "set-token" if args.len() == 4 && args[2] == "--expires" => Ok(Command::ProfileSetToken {
+            selector: parse_selector(&args[1])?,
+            expires: Some(parse_expiry(&args[3])?),
+        }),
+        "set-token" if args.len() > 2 => Err(
+            "The token is read from standard input, never from arguments: claudock profile set-token NAME [--expires ISO8601_DATE]."
+                .to_owned(),
+        ),
+        "clear-token" if args.len() == 2 => Ok(Command::ProfileClearToken {
+            selector: parse_selector(&args[1])?,
+        }),
+        "clear-token" if args.len() > 2 => Err(
+            "profile clear-token takes only a profile name: claudock profile clear-token NAME."
+                .to_owned(),
+        ),
+        _ => Err("Unknown command or unexpected arguments.".to_owned()),
+    }
+}
+
+fn parse_profile_add(name_raw: &str, options: &[String]) -> Result<Command, String> {
+    let name = parse_new_name(name_raw)?;
+    let mut kinds: Vec<&str> = Vec::new();
+    let mut directory: Option<String> = None;
+    let mut endpoint: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut behaves_as: Option<String> = None;
+    let mut project: Option<String> = None;
+    let mut region: Option<String> = None;
+    let mut adc: Option<String> = None;
+
+    let mut i = 0usize;
+    while i < options.len() {
+        let opt = options[i].as_str();
+        if matches!(
+            opt,
+            "--api-key" | "--console" | "--endpoint" | "--vertex" | "--codex"
+        ) && !kinds.is_empty()
+            && !kinds.contains(&opt)
+        {
+            return Err(
+                "Choose only one of --api-key, --console, --endpoint, --vertex, or --codex."
+                    .to_owned(),
+            );
+        }
+        match opt {
+            "--api-key" | "--console" | "--vertex" | "--codex" if !kinds.contains(&opt) => {
+                kinds.push(opt);
+                i += 1;
+            }
+            "--endpoint" | "--model" | "--behaves-as" if i + 1 >= options.len() => {
+                return Err(format!(
+                    "{opt} needs a value: claudock profile add NAME --endpoint URL --model MODEL [--behaves-as CATALOG_MODEL]."
+                ));
+            }
+            "--behaves-as" if behaves_as.is_none() => {
+                behaves_as = Some(
+                    EndpointConfiguration::validated_behaves_as(&options[i + 1])
+                        .map_err(|e| e.to_string())?,
+                );
+                i += 2;
+            }
+            "--endpoint" if endpoint.is_none() => {
+                endpoint = Some(
+                    EndpointConfiguration::validated_base_url(&options[i + 1])
+                        .map_err(|e| e.to_string())?,
+                );
+                kinds.push("--endpoint");
+                i += 2;
+            }
+            "--model" if model.is_none() => {
+                model = Some(
+                    EndpointConfiguration::validated_model(&options[i + 1])
+                        .map_err(|e| e.to_string())?,
+                );
+                i += 2;
+            }
+            "--project" if project.is_none() && i + 1 < options.len() => {
+                project = Some(options[i + 1].clone());
+                i += 2;
+            }
+            "--region" if region.is_none() && i + 1 < options.len() => {
+                region = Some(options[i + 1].clone());
+                i += 2;
+            }
+            "--adc" if adc.is_none() && i + 1 < options.len() => {
+                adc = Some(options[i + 1].clone());
+                i += 2;
+            }
+            "--directory" if directory.is_none() && i + 1 < options.len() => {
+                let path = &options[i + 1];
+                if !path.starts_with('/')
+                    || path.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+                {
+                    return Err("--directory requires an absolute directory path.".to_owned());
+                }
+                directory = Some(path.clone());
+                i += 2;
+            }
+            other
+                if other.starts_with("--api-key=")
+                    || (kinds.contains(&"--api-key") && !other.starts_with('-')) =>
+            {
+                return Err(
+                    "--api-key takes no value. The key is read from standard input, never from arguments."
+                        .to_owned(),
+                );
+            }
+            _ => return Err("Unknown command or unexpected arguments.".to_owned()),
+        }
+    }
+
+    if kinds.as_slice() == ["--vertex"] {
+        let (Some(proj), Some(reg)) = (project, region) else {
+            return Err(
+                "Use: claudock profile add NAME --vertex --project PROJECT_ID --region REGION [--directory ABS_PATH]."
+                    .to_owned(),
+            );
+        };
+        if model.is_some() || behaves_as.is_some() {
+            return Err(
+                "Use: claudock profile add NAME --vertex --project PROJECT_ID --region REGION [--directory ABS_PATH]."
+                    .to_owned(),
+            );
+        }
+        let vertex = VertexConfiguration::new(proj, reg, adc).map_err(|e| e.to_string())?;
+        return Ok(Command::ProfileAddVertex {
+            name,
+            vertex,
+            directory,
+        });
+    }
+    if project.is_some() || region.is_some() || adc.is_some() {
+        return Err("--project and --region require --vertex.".to_owned());
+    }
+    if let Some(base_url) = endpoint {
+        let Some(model) = model else {
+            return Err(
+                "--endpoint needs --model MODEL, the one model the profile is pinned to."
+                    .to_owned(),
+            );
+        };
+        if directory.is_some() {
+            return Err(
+                "An endpoint profile gets a config folder of its own; --directory does not combine with --endpoint."
+                    .to_owned(),
+            );
+        }
+        let ep = EndpointConfiguration::new(&base_url, &model, behaves_as.as_deref())
+            .map_err(|e| e.to_string())?;
+        return Ok(Command::ProfileAddEndpoint { name, endpoint: ep });
+    }
+    if model.is_some() || behaves_as.is_some() {
+        return Err(
+            "--model and --behaves-as go with --endpoint URL: claudock profile add NAME --endpoint URL --model MODEL."
+                .to_owned(),
+        );
+    }
+    match kinds.as_slice() {
+        ["--api-key"] => Ok(Command::ProfileAddApiKey { name, directory }),
+        ["--console"] => Ok(Command::ProfileAddConsoleLogin { name, directory }),
+        ["--codex"] => Ok(Command::ProfileAddCodex { name, directory }),
+        [] => Ok(Command::ProfileAdd { name, directory }),
+        _ => Err("Unknown command or unexpected arguments.".to_owned()),
+    }
+}
+
+fn parse_set_endpoint(selector_raw: &str, options: &[String]) -> Result<Command, String> {
+    let selector = parse_selector(selector_raw)?;
+    let mut url: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut behaves_as: Option<Option<String>> = None;
+    let mut i = 0usize;
+    while i < options.len() {
+        let opt = options[i].as_str();
+        let valid_pair = i + 1 < options.len()
+            && ((opt == "--endpoint" && url.is_none())
+                || (opt == "--model" && model.is_none())
+                || (opt == "--behaves-as" && behaves_as.is_none()));
+        if !valid_pair {
+            return Err(
+                "Use: claudock profile set-endpoint NAME [--endpoint URL] [--model MODEL] [--behaves-as CATALOG_MODEL|none]."
+                    .to_owned(),
+            );
+        }
+        let val = &options[i + 1];
+        match opt {
+            "--endpoint" => {
+                url = Some(
+                    EndpointConfiguration::validated_base_url(val).map_err(|e| e.to_string())?,
+                );
+            }
+            "--model" => {
+                model =
+                    Some(EndpointConfiguration::validated_model(val).map_err(|e| e.to_string())?);
+            }
+            _ => {
+                if val == "none" {
+                    behaves_as = Some(None);
+                } else {
+                    behaves_as = Some(Some(
+                        EndpointConfiguration::validated_behaves_as(val)
+                            .map_err(|e| e.to_string())?,
+                    ));
+                }
+            }
+        }
+        i += 2;
+    }
+    Ok(Command::ProfileSetEndpoint {
+        selector,
+        url,
+        model,
+        behaves_as,
+    })
+}
+
+fn parse_expiry(raw: &str) -> Result<DateTime<Utc>, String> {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+        let utc = dt.with_timezone(&Utc);
+        if utc.timestamp() > 0 || (utc.timestamp() == 0 && utc.timestamp_subsec_nanos() > 0) {
+            return Ok(utc);
+        }
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        && let Some(ndt) = date.and_hms_opt(0, 0, 0)
+    {
+        let utc = DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc);
+        if utc.timestamp() > 0 {
+            return Ok(utc);
+        }
+    }
+    Err("--expires needs an ISO 8601 date, such as 2026-12-31 or 2026-12-31T23:59:59Z.".to_owned())
+}
+
+fn reject_credential_arg(value: &str) -> Result<(), String> {
+    if value.to_ascii_lowercase().starts_with("sk-ant-") {
+        return Err(
+            "That looks like a Claude key or token, not a profile name. Keys and tokens are read from standard input, never from arguments."
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn parse_selector(value: &str) -> Result<String, String> {
+    reject_credential_arg(value)?;
+    if value.is_empty()
+        || !value
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("Use a profile name or its exact claude-NAME selector.".to_owned());
+    }
+    Ok(value.to_owned())
+}
+
+fn parse_new_name(value: &str) -> Result<String, String> {
+    reject_credential_arg(value)?;
+    if value.eq_ignore_ascii_case("default") || value.eq_ignore_ascii_case("auto") {
+        return Err(
+            "The profile names 'default' and 'auto' are reserved. Choose another name.".to_owned(),
+        );
+    }
+    let valid = (1..=40).contains(&value.len())
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !valid {
+        return Err(
+            "Use 1–40 letters, numbers, underscores, or hyphens, starting with a letter or number."
+                .to_owned(),
+        );
+    }
+    Ok(value.to_owned())
 }
 
 fn parse_usage_args(options: &[String]) -> Result<Command, String> {
@@ -183,6 +1011,201 @@ fn usage_syntax_error(command: &str) -> String {
     )
 }
 
+// ---------------------------------------------------------------------------
+// Helpers & Secret Input (hidden TTY / bounded piped stdin, never argv)
+// ---------------------------------------------------------------------------
+
+fn resolve_profile(selector: &str, home: &Path) -> Result<Profile, (u8, String)> {
+    match ProfileStore::resolve(selector, home) {
+        Ok(Some(profile)) => Ok(profile),
+        Ok(None) => Err((
+            1u8,
+            format!("No profile named '{selector}'. Run 'claudock profile list'."),
+        )),
+        Err(err) => Err((1u8, err.to_string())),
+    }
+}
+
+fn resolve_token_profile(selector: &str, home: &Path) -> Result<Profile, (u8, String)> {
+    let profile = resolve_profile(selector, home)?;
+    match profile.auth_kind {
+        ProfileAuthKind::Subscription => {}
+        ProfileAuthKind::ApiKey => {
+            return Err((
+                1u8,
+                format!(
+                    "'{}' uses a Console API key. Inference tokens are only for Claude subscription profiles.",
+                    profile.name()
+                ),
+            ));
+        }
+        ProfileAuthKind::ConsoleLogin => {
+            return Err((
+                1u8,
+                format!(
+                    "'{}' signs in to an Anthropic Console account. Inference tokens are only for Claude subscription profiles.",
+                    profile.name()
+                ),
+            ));
+        }
+        ProfileAuthKind::Endpoint => {
+            return Err((
+                1u8,
+                format!(
+                    "'{}' uses a third-party endpoint with its own key. Inference tokens are only for Claude subscription profiles.",
+                    profile.name()
+                ),
+            ));
+        }
+        ProfileAuthKind::Vertex => {
+            return Err((
+                2u8,
+                "Vertex uses Google Application Default Credentials, not an inference token. Run 'claudock help' for usage."
+                    .to_owned(),
+            ));
+        }
+        ProfileAuthKind::Codex => {
+            return Err((
+                1u8,
+                "Inference tokens are only for Claude subscription profiles.".to_owned(),
+            ));
+        }
+    }
+    if profile.discovery_note.is_some() || profile.is_vertex || profile.config_directory.is_empty()
+    {
+        return Err((
+            1u8,
+            "Choose a supported Claude subscription profile.".to_owned(),
+        ));
+    }
+    Ok(profile)
+}
+
+fn print_leftovers(profile: &Profile, home: &Path) {
+    let lookup = ProfileKeychainItems::lookup(profile, home);
+    if !lookup.existing.is_empty() || !lookup.unchecked.is_empty() {
+        println!("Credentials left in Keychain. To delete one, run its command:");
+        for item in &lookup.existing {
+            println!("  {}\n    {}", item.title(), item.delete_command());
+        }
+        for item in &lookup.unchecked {
+            println!(
+                "  {} (Keychain could not be checked; it may not exist)\n    {}",
+                item.title(),
+                item.delete_command()
+            );
+        }
+    }
+    if !profile.config_directory.is_empty() {
+        let shown = field(&profile.config_directory);
+        let note = if shown == profile.config_directory {
+            ""
+        } else {
+            " (control characters in the name are shown as spaces)"
+        };
+        println!("Config folder: {}{note}", shell_quote(&shown));
+    }
+    if profile.auth_kind.is_endpoint() {
+        println!(
+            "Keys and tokens stay valid until they are revoked: an endpoint key at its provider, others in the Console or on claude.ai."
+        );
+    } else {
+        println!(
+            "Keys and tokens stay valid at Anthropic until they are revoked in the Console or on claude.ai."
+        );
+    }
+}
+
+fn read_secret_input(prompt: &str) -> Result<String, String> {
+    let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
+    let data = if is_tty {
+        read_terminal_secret(prompt)?
+    } else {
+        read_piped_secret()?
+    };
+    String::from_utf8(data).map_err(|_| "Standard input is not UTF-8 text.".to_owned())
+}
+
+fn read_piped_secret() -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    let stdin = io::stdin();
+    let mut handle = stdin.lock().take((SECRET_INPUT_LIMIT + 1) as u64);
+    handle
+        .read_to_end(&mut data)
+        .map_err(|_| "Could not read standard input.".to_owned())?;
+    if data.len() > SECRET_INPUT_LIMIT {
+        return Err("Standard input is larger than 4 KiB.".to_owned());
+    }
+    Ok(data)
+}
+
+fn read_terminal_secret(prompt: &str) -> Result<Vec<u8>, String> {
+    let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut saved) } != 0 {
+        return Err("Could not read the terminal settings.".to_owned());
+    }
+    struct TermiosRestore(libc::termios);
+    impl Drop for TermiosRestore {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &self.0);
+            }
+        }
+    }
+    let _restore = TermiosRestore(saved);
+
+    let mut hidden = saved;
+    hidden.c_lflag &= !(libc::ECHO | libc::ECHONL);
+    loop {
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &hidden) } == 0 {
+            break;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return Err("Could not hide terminal input.".to_owned());
+        }
+    }
+
+    {
+        let mut stderr = io::stderr().lock();
+        let _ = stderr.write_all(prompt.as_bytes());
+        let _ = stderr.flush();
+    }
+
+    let mut data = Vec::new();
+    loop {
+        let mut byte = 0u8;
+        let count = unsafe { libc::read(libc::STDIN_FILENO, (&mut byte as *mut u8).cast(), 1) };
+        if count < 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err("Could not read the terminal.".to_owned());
+        }
+        if count == 0 || byte == b'\n' {
+            break;
+        }
+        data.push(byte);
+        if data.len() > SECRET_INPUT_LIMIT {
+            return Err("The input is larger than 4 KiB.".to_owned());
+        }
+    }
+    {
+        let mut stderr = io::stderr().lock();
+        let _ = stderr.write_all(b"\n");
+        let _ = stderr.flush();
+    }
+    Ok(data)
+}
+
+fn current_executable() -> Result<String, String> {
+    let exe = env::current_exe().map_err(|_| {
+        "Could not locate this Claudock CLI executable. Enable shell integration from Claudock Settings."
+            .to_owned()
+    })?;
+    let resolved = fs::canonicalize(&exe).unwrap_or(exe);
+    Ok(resolved.to_string_lossy().into_owned())
+}
+
 fn home_dir() -> Result<PathBuf, String> {
     let home = env::var("HOME").map_err(|_| "Could not locate the home directory.".to_owned())?;
     if !home.starts_with('/') || home.as_bytes().contains(&0) {
@@ -237,7 +1260,7 @@ fn endpoint_note(endpoint: &EndpointConfiguration) -> String {
     )
 }
 
-fn subscription_reading(profile: &Profile, home: &PathBuf) -> Result<UsageReading, MonitorError> {
+fn subscription_reading(profile: &Profile, home: &Path) -> Result<UsageReading, MonitorError> {
     let creds = CredentialStore::read(profile, home)?;
     let snapshot = UsageClient::fetch(&creds)?;
     Ok(UsageReading::from_snapshot(
@@ -246,7 +1269,7 @@ fn subscription_reading(profile: &Profile, home: &PathBuf) -> Result<UsageReadin
     ))
 }
 
-fn run_usage(home: &PathBuf, max_age: Duration, as_json: bool) -> Result<ExitCode, (u8, String)> {
+fn run_usage(home: &Path, max_age: Duration, as_json: bool) -> Result<ExitCode, (u8, String)> {
     let profiles = ProfileStore::load(home).map_err(|e| (1u8, e.to_string()))?;
     let mut fetcher = UsageFetcher::new(home, Duration::from_secs(LOCK_WAIT_SECS));
     let mut failed = false;
@@ -296,26 +1319,86 @@ fn run_usage(home: &PathBuf, max_age: Duration, as_json: bool) -> Result<ExitCod
             continue;
         }
         if profile.auth_kind != ProfileAuthKind::Subscription {
-            let billing = match profile.auth_kind {
-                ProfileAuthKind::Vertex => "Vertex AI profiles are billed by Google Cloud and have",
-                ProfileAuthKind::ApiKey => "Console API key profiles are billed per token and have",
-                ProfileAuthKind::ConsoleLogin => {
-                    "Console login profiles are billed per token and have"
+            match APICreditStore::status(profile, home) {
+                Ok(Some(credit)) => {
+                    let plan = if profile.auth_kind == ProfileAuthKind::Vertex {
+                        "Vertex AI"
+                    } else {
+                        APICreditStatus::PLAN
+                    };
+                    if as_json {
+                        json_rows.push(json!({
+                            "profile": name,
+                            "command": profile.command,
+                            "status": "current",
+                            "plan": plan,
+                            "window": credit.usage_window(),
+                            "usedPercent": credit.used_percent_text(),
+                            "balanceUSD": credit.balance.to_string(),
+                            "spentUSD": credit.spent.to_string(),
+                            "leftUSD": credit.left().to_string(),
+                            "asOf": credit.as_of.to_rfc3339_opts(SecondsFormat::Millis, true),
+                        }));
+                    } else {
+                        let line = [
+                            field(&name),
+                            field(plan),
+                            field(&credit.usage_window()),
+                            field(&credit.used_percent_text()),
+                            "-".to_owned(),
+                        ]
+                        .join("\t");
+                        let _ = writeln!(out, "{line}");
+                    }
                 }
-                _ => "This profile has",
-            };
-            let note = format!(
-                "skipped; {billing} no subscription limits. Set its balance with: claudock profile set-credit {name} AMOUNT"
-            );
-            if as_json {
-                json_rows.push(json!({
-                    "profile": name,
-                    "command": profile.command,
-                    "status": "skipped",
-                    "note": note,
-                }));
-            } else {
-                write_error(&format!("{}: {note}", field(&name)));
+                Ok(None) => {
+                    let billing = match profile.auth_kind {
+                        ProfileAuthKind::Vertex => {
+                            "Vertex AI profiles are billed by Google Cloud and have".to_owned()
+                        }
+                        ProfileAuthKind::ApiKey => {
+                            "Console API key profiles are billed per token and have".to_owned()
+                        }
+                        ProfileAuthKind::ConsoleLogin => {
+                            ConsoleLogin::organization_name(profile, home)
+                                .map(|org| {
+                                    format!("Console login · {org} is billed per token and has")
+                                })
+                                .unwrap_or_else(|| {
+                                    "Console login profiles are billed per token and have"
+                                        .to_owned()
+                                })
+                        }
+                        _ => "This profile has".to_owned(),
+                    };
+                    let note = format!(
+                        "skipped; {billing} no subscription limits. Set its balance with: claudock profile set-credit {name} AMOUNT"
+                    );
+                    if as_json {
+                        json_rows.push(json!({
+                            "profile": name,
+                            "command": profile.command,
+                            "status": "skipped",
+                            "note": note,
+                        }));
+                    } else {
+                        write_error(&format!("{}: {note}", field(&name)));
+                    }
+                }
+                Err(error) => {
+                    failed = true;
+                    if as_json {
+                        json_rows.push(json!({
+                            "profile": name,
+                            "command": profile.command,
+                            "status": "failed",
+                            "errorCode": error.code(),
+                            "error": error.to_string(),
+                        }));
+                    } else {
+                        write_error(&format!("{}: {error}", field(&name)));
+                    }
+                }
             }
             continue;
         }
@@ -422,7 +1505,7 @@ struct AvailableRow {
 }
 
 fn run_available(
-    home: &PathBuf,
+    home: &Path,
     max_age: Duration,
     names_only: bool,
 ) -> Result<ExitCode, (u8, String)> {
@@ -451,11 +1534,52 @@ fn run_available(
             continue;
         }
         if profile.auth_kind.tracks_credit() {
-            write_error(&format!(
-                "{}: not listed; set its local credit or budget to track it: claudock profile set-credit {} AMOUNT",
-                field(&name),
-                field(&name)
-            ));
+            let kind = match profile.auth_kind {
+                ProfileAuthKind::Vertex => "vertex",
+                ProfileAuthKind::ApiKey => "api-key",
+                _ => "console-login",
+            };
+            let credit = match APICreditStore::status(profile, home) {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    write_error(&format!(
+                        "{}: not listed; set its local credit or budget to track it: claudock profile set-credit {} AMOUNT",
+                        field(&name),
+                        field(&name)
+                    ));
+                    continue;
+                }
+                Err(err) => {
+                    write_error(&format!("{}: {err}", field(&name)));
+                    continue;
+                }
+            };
+            if !AccountAvailability::classify_with_credit(
+                profile,
+                None,
+                None,
+                Some(&credit),
+                false,
+                now,
+            )
+            .has_room()
+            {
+                continue;
+            }
+            let plan = if profile.auth_kind == ProfileAuthKind::Vertex {
+                "Vertex AI"
+            } else {
+                APICreditStatus::PLAN
+            };
+            rows.push(AvailableRow {
+                name,
+                kind,
+                plan,
+                left: credit.left_text(),
+                limit: "Credit".to_owned(),
+                resets: "-".to_owned(),
+                rank: -2.0 + (1.0 - credit.fraction()),
+            });
             continue;
         }
 
@@ -477,8 +1601,14 @@ fn run_available(
             }
         };
 
-        let status =
-            AccountAvailability::classify(profile, Some(&reading.snapshot), error.as_ref(), now);
+        let status = AccountAvailability::classify_with_credit(
+            profile,
+            Some(&reading.snapshot),
+            error.as_ref(),
+            None,
+            false,
+            now,
+        );
         let Some(headroom) = reading.snapshot.headroom(now) else {
             continue;
         };
@@ -577,7 +1707,7 @@ fn age_text(fetched_at: DateTime<Utc>) -> String {
 fn field(input: &str) -> String {
     input
         .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .map(|ch| if is_control_or_format(ch) { ' ' } else { ch })
         .collect()
 }
 
@@ -591,11 +1721,26 @@ Claudock — Claude Code profiles, together
 
 Usage:
   claudock profile list
+  claudock profile add NAME [--directory ABS_PATH]
+  claudock profile add NAME --api-key [--directory ABS_PATH]
+  claudock profile add NAME --console [--directory ABS_PATH]
+  claudock profile add NAME --vertex --project PROJECT_ID --region REGION [--adc ABS_PATH] [--directory ABS_PATH]
+  claudock profile add NAME --endpoint URL --model MODEL [--behaves-as CATALOG_MODEL]
+  claudock profile add NAME --codex [--directory ABS_PATH]
+  claudock profile set-key NAME
+  claudock profile set-endpoint NAME [--endpoint URL] [--model MODEL] [--behaves-as CATALOG_MODEL|none]
+  claudock profile set-credit NAME AMOUNT
+  claudock profile set-token NAME [--expires ISO8601_DATE]
+  claudock profile tokens
+  claudock profile clear-token NAME
+  claudock profile rename NAME NEWNAME
+  claudock profile remove NAME
+  claudock profile import-shell
   claudock usage [--max-age SECONDS | --fresh] [--json]
   claudock available [--names] [--max-age SECONDS | --fresh]
+  claudock require-token on|off|status
+  claudock shell enable|disable|status|profile-names
   claudock version
 
-Quota readings are shared in ~/Library/Application Support/Claudock/usage-cache.json,
-and a reading younger than 180 seconds is printed without asking Claude again.
-'--max-age SECONDS' (0 to 86400) sets that age; '--fresh' asks for new readings.
-A profile that Claude rate-limits (HTTP 429) cools down before retrying.";
+Keys and tokens are read from standard input, never from arguments.
+Removal keeps Claude data and credentials, listing any retained Keychain items.";

@@ -17,11 +17,24 @@ public struct KernelEndpoint: Codable, Equatable, Sendable {
     public let baseURL: String
     public let model: String
     public let behavesAs: String?
+
+    public init(baseURL: String, model: String, behavesAs: String? = nil) {
+        self.baseURL = baseURL
+        self.model = model
+        self.behavesAs = behavesAs
+    }
 }
 
 public struct KernelVertex: Codable, Equatable, Sendable {
     public let project: String
     public let region: String
+    public let adc: String?
+
+    public init(project: String, region: String, adc: String? = nil) {
+        self.project = project
+        self.region = region
+        self.adc = adc
+    }
 }
 
 public struct KernelProfile: Codable, Equatable, Sendable {
@@ -34,6 +47,28 @@ public struct KernelProfile: Codable, Equatable, Sendable {
     public let authKind: String?
     public let endpoint: KernelEndpoint?
     public let vertex: KernelVertex?
+
+    public init(
+        command: String,
+        configDirectory: String,
+        isVertex: Bool = false,
+        discoveryNote: String? = nil,
+        registryID: String? = nil,
+        managed: Bool = false,
+        authKind: String? = nil,
+        endpoint: KernelEndpoint? = nil,
+        vertex: KernelVertex? = nil
+    ) {
+        self.command = command
+        self.configDirectory = configDirectory
+        self.isVertex = isVertex
+        self.discoveryNote = discoveryNote
+        self.registryID = registryID
+        self.managed = managed
+        self.authKind = authKind
+        self.endpoint = endpoint
+        self.vertex = vertex
+    }
 }
 
 public struct KernelUsageWindow: Codable, Equatable, Sendable {
@@ -105,6 +140,57 @@ public struct KernelFetchPassResult: Decodable, Equatable, Sendable {
     public let profiles: [KernelFetchRow]
 }
 
+public struct KernelKeyStatus: Decodable, Equatable, Sendable {
+    public let saved: Bool
+    public let service: String
+}
+
+public struct KernelConsoleLoginStatus: Decodable, Equatable, Sendable {
+    public let signedIn: Bool
+    public let organizationName: String?
+    public let service: String
+}
+
+public struct KernelMintTokenStatus: Decodable, Equatable, Sendable {
+    public let status: String
+    public let expiresAt: Date?
+    public let identityVerified: Bool
+}
+
+public struct KernelMintTokenDeleteResult: Decodable, Equatable, Sendable {
+    public let deleted: Bool
+    public let service: String
+}
+
+public struct KernelKeychainItem: Decodable, Equatable, Sendable {
+    public let kind: String
+    public let service: String
+    public let title: String
+    public let deleteCommand: String
+}
+
+public struct KernelKeychainLookup: Decodable, Equatable, Sendable {
+    public let existing: [KernelKeychainItem]
+    public let unchecked: [KernelKeychainItem]
+}
+
+public struct KernelCreditStatus: Decodable, Equatable, Sendable {
+    public let balance: String
+    public let spent: String
+    public let left: String
+    public let usedPercent: String
+    public let fraction: Double
+    public let isLow: Bool
+    public let leftText: String
+    public let balanceText: String
+    public let usageWindow: String
+    public let asOf: Date
+}
+
+private struct CreditStatusBox: Decodable {
+    let status: KernelCreditStatus?
+}
+
 public enum ClaudockKernel {
     public static func abiVersion() -> UInt32 {
         claudock_abi_version()
@@ -120,28 +206,409 @@ public enum ClaudockKernel {
     }
 
     public static func listProfiles(home: String) throws -> [KernelProfile] {
-        let ptr = home.withCString { homePtr in
-            claudock_list_profiles_json(homePtr)
-        }
+        let ptr = home.withCString { claudock_list_profiles_json($0) }
         return try decodeEnvelope(ptr)
     }
 
     public static func readUsageCache(home: String, now: Date = Date()) throws -> KernelUsageCache {
         let ms = Int64((now.timeIntervalSince1970 * 1000.0).rounded())
-        let ptr = home.withCString { homePtr in
-            claudock_read_usage_cache_json(homePtr, ms)
-        }
+        let ptr = home.withCString { claudock_read_usage_cache_json($0, ms) }
         return try decodeEnvelope(ptr)
     }
 
     public static func fetchUsagePass(_ request: KernelFetchRequest) throws -> KernelFetchPassResult {
+        try callJSON(request, claudock_fetch_usage_pass_json)
+    }
+
+    // MARK: Profile Mutations
+
+    public static func addProfile(
+        name: String,
+        configDirectory: String? = nil,
+        home: String
+    ) throws -> KernelProfile {
+        struct Req: Encodable {
+            let home: String
+            let name: String
+            let configDirectory: String?
+        }
+        return try callJSON(
+            Req(home: home, name: name, configDirectory: configDirectory),
+            claudock_profile_add_json
+        )
+    }
+
+    public static func addAPIKeyProfile(
+        name: String,
+        apiKey: String,
+        configDirectory: String? = nil,
+        home: String
+    ) throws -> KernelProfile {
+        struct Req: Encodable {
+            let home: String
+            let name: String
+            let apiKey: String
+            let configDirectory: String?
+        }
+        return try callJSON(
+            Req(home: home, name: name, apiKey: apiKey, configDirectory: configDirectory),
+            claudock_profile_add_api_key_json
+        )
+    }
+
+    public static func addConsoleLoginProfile(
+        name: String,
+        configDirectory: String? = nil,
+        home: String
+    ) throws -> KernelProfile {
+        struct Req: Encodable {
+            let home: String
+            let name: String
+            let configDirectory: String?
+        }
+        return try callJSON(
+            Req(home: home, name: name, configDirectory: configDirectory),
+            claudock_profile_add_console_login_json
+        )
+    }
+
+    public static func addEndpointProfile(
+        name: String,
+        baseURL: String,
+        model: String,
+        behavesAs: String? = nil,
+        apiKey: String,
+        home: String
+    ) throws -> KernelProfile {
+        struct Req: Encodable {
+            let home: String
+            let name: String
+            let baseURL: String
+            let model: String
+            let behavesAs: String?
+            let apiKey: String
+        }
+        return try callJSON(
+            Req(
+                home: home,
+                name: name,
+                baseURL: baseURL,
+                model: model,
+                behavesAs: behavesAs,
+                apiKey: apiKey
+            ),
+            claudock_profile_add_endpoint_json
+        )
+    }
+
+    public static func addVertexProfile(
+        name: String,
+        project: String,
+        region: String,
+        adc: String? = nil,
+        configDirectory: String? = nil,
+        home: String
+    ) throws -> KernelProfile {
+        struct Req: Encodable {
+            let home: String
+            let name: String
+            let project: String
+            let region: String
+            let adc: String?
+            let configDirectory: String?
+        }
+        return try callJSON(
+            Req(
+                home: home,
+                name: name,
+                project: project,
+                region: region,
+                adc: adc,
+                configDirectory: configDirectory
+            ),
+            claudock_profile_add_vertex_json
+        )
+    }
+
+    public static func addCodexProfile(
+        name: String,
+        configDirectory: String? = nil,
+        home: String
+    ) throws -> KernelProfile {
+        struct Req: Encodable {
+            let home: String
+            let name: String
+            let configDirectory: String?
+        }
+        return try callJSON(
+            Req(home: home, name: name, configDirectory: configDirectory),
+            claudock_profile_add_codex_json
+        )
+    }
+
+    public static func renameProfile(
+        _ profile: KernelProfile,
+        to newName: String,
+        home: String
+    ) throws -> KernelProfile {
+        struct Req: Encodable {
+            let home: String
+            let profile: KernelProfile
+            let newName: String
+        }
+        return try callJSON(
+            Req(home: home, profile: profile, newName: newName),
+            claudock_profile_rename_json
+        )
+    }
+
+    public static func removeProfile(_ profile: KernelProfile, home: String) throws {
+        struct Req: Encodable {
+            let home: String
+            let profile: KernelProfile
+        }
+        let _: Bool = try callJSON(Req(home: home, profile: profile), claudock_profile_remove_json)
+    }
+
+    public static func setEndpoint(
+        _ endpoint: KernelEndpoint,
+        for profile: KernelProfile,
+        home: String
+    ) throws -> KernelProfile {
+        struct Req: Encodable {
+            let home: String
+            let profile: KernelProfile
+            let baseURL: String
+            let model: String
+            let behavesAs: String?
+        }
+        return try callJSON(
+            Req(
+                home: home,
+                profile: profile,
+                baseURL: endpoint.baseURL,
+                model: endpoint.model,
+                behavesAs: endpoint.behavesAs
+            ),
+            claudock_profile_set_endpoint_json
+        )
+    }
+
+    public static func setAuthKind(
+        _ authKind: String,
+        for profile: KernelProfile,
+        apiKey: String? = nil,
+        home: String
+    ) throws -> KernelProfile {
+        struct Req: Encodable {
+            let home: String
+            let profile: KernelProfile
+            let authKind: String
+            let apiKey: String?
+        }
+        return try callJSON(
+            Req(home: home, profile: profile, authKind: authKind, apiKey: apiKey),
+            claudock_profile_set_auth_kind_json
+        )
+    }
+
+    public static func importShellProfiles(home: String) throws -> [KernelProfile] {
+        let ptr = home.withCString { claudock_profile_import_shell_json($0) }
+        return try decodeEnvelope(ptr)
+    }
+
+    // MARK: Secrets & Keychain Inventory
+
+    public static func apiKeyStatus(profile: KernelProfile, home: String) throws -> KernelKeyStatus {
+        struct Req: Encodable { let home: String; let profile: KernelProfile }
+        return try callJSON(Req(home: home, profile: profile), claudock_api_key_status_json)
+    }
+
+    public static func saveAPIKey(_ apiKey: String, profile: KernelProfile, home: String) throws {
+        struct Req: Encodable { let home: String; let profile: KernelProfile; let apiKey: String }
+        let _: Bool = try callJSON(
+            Req(home: home, profile: profile, apiKey: apiKey),
+            claudock_api_key_save_json
+        )
+    }
+
+    public static func deleteAPIKey(profile: KernelProfile, home: String) throws {
+        struct Req: Encodable { let home: String; let profile: KernelProfile }
+        let _: Bool = try callJSON(Req(home: home, profile: profile), claudock_api_key_delete_json)
+    }
+
+    public static func endpointKeyStatus(
+        profile: KernelProfile,
+        home: String
+    ) throws -> KernelKeyStatus {
+        struct Req: Encodable { let home: String; let profile: KernelProfile }
+        return try callJSON(Req(home: home, profile: profile), claudock_endpoint_key_status_json)
+    }
+
+    public static func saveEndpointKey(
+        _ apiKey: String,
+        profile: KernelProfile,
+        home: String
+    ) throws {
+        struct Req: Encodable { let home: String; let profile: KernelProfile; let apiKey: String }
+        let _: Bool = try callJSON(
+            Req(home: home, profile: profile, apiKey: apiKey),
+            claudock_endpoint_key_save_json
+        )
+    }
+
+    public static func deleteEndpointKey(profile: KernelProfile, home: String) throws {
+        struct Req: Encodable { let home: String; let profile: KernelProfile }
+        let _: Bool = try callJSON(
+            Req(home: home, profile: profile),
+            claudock_endpoint_key_delete_json
+        )
+    }
+
+    public static func consoleLoginStatus(
+        profile: KernelProfile,
+        home: String
+    ) throws -> KernelConsoleLoginStatus {
+        struct Req: Encodable { let home: String; let profile: KernelProfile }
+        return try callJSON(Req(home: home, profile: profile), claudock_console_login_status_json)
+    }
+
+    public static func mintTokenStatus(
+        profile: KernelProfile,
+        home: String,
+        now: Date = Date()
+    ) throws -> KernelMintTokenStatus {
+        struct Req: Encodable {
+            let home: String
+            let profile: KernelProfile
+            let nowUnixMs: Int64
+        }
+        let ms = Int64((now.timeIntervalSince1970 * 1000.0).rounded())
+        return try callJSON(
+            Req(home: home, profile: profile, nowUnixMs: ms),
+            claudock_mint_token_status_json
+        )
+    }
+
+    public static func importMintToken(
+        _ token: String,
+        profile: KernelProfile,
+        expiresAt: Date? = nil,
+        home: String
+    ) throws -> KernelMintTokenStatus {
+        struct Req: Encodable {
+            let home: String
+            let profile: KernelProfile
+            let token: String
+            let expiresAt: String?
+        }
+        let expText = expiresAt.map { ISO8601DateFormatter().string(from: $0) }
+        return try callJSON(
+            Req(home: home, profile: profile, token: token, expiresAt: expText),
+            claudock_mint_token_import_json
+        )
+    }
+
+    public static func deleteMintToken(
+        profile: KernelProfile,
+        home: String
+    ) throws -> KernelMintTokenDeleteResult {
+        struct Req: Encodable { let home: String; let profile: KernelProfile }
+        return try callJSON(Req(home: home, profile: profile), claudock_mint_token_delete_json)
+    }
+
+    public static func lookupProfileKeychainItems(
+        profile: KernelProfile,
+        home: String
+    ) throws -> KernelKeychainLookup {
+        struct Req: Encodable { let home: String; let profile: KernelProfile }
+        return try callJSON(
+            Req(home: home, profile: profile),
+            claudock_profile_keychain_lookup_json
+        )
+    }
+
+    // MARK: Credit Ledger
+
+    public static func getCreditStatus(
+        profile: KernelProfile,
+        home: String
+    ) throws -> KernelCreditStatus? {
+        struct Req: Encodable { let home: String; let profile: KernelProfile }
+        let box: CreditStatusBox = try callJSON(
+            Req(home: home, profile: profile),
+            claudock_credit_status_json
+        )
+        return box.status
+    }
+
+    public static func setCreditBalance(
+        _ amount: String,
+        profile: KernelProfile,
+        home: String,
+        now: Date = Date()
+    ) throws -> KernelCreditStatus {
+        struct Req: Encodable {
+            let home: String
+            let profile: KernelProfile
+            let amount: String
+            let nowUnixMs: Int64
+        }
+        let ms = Int64((now.timeIntervalSince1970 * 1000.0).rounded())
+        return try callJSON(
+            Req(home: home, profile: profile, amount: amount, nowUnixMs: ms),
+            claudock_credit_set_balance_json
+        )
+    }
+
+    // MARK: Shell Integration
+
+    public static func shellStatus(home: String) throws -> Bool {
+        let ptr = home.withCString { claudock_shell_status_json($0) }
+        return try decodeEnvelope(ptr)
+    }
+
+    public static func shellEnable(cliPath: String, home: String) throws {
+        struct Req: Encodable { let home: String; let cliPath: String }
+        let _: Bool = try callJSON(Req(home: home, cliPath: cliPath), claudock_shell_enable_json)
+    }
+
+    public static func shellDisable(home: String) throws {
+        let ptr = home.withCString { claudock_shell_disable_json($0) }
+        let _: Bool = try decodeEnvelope(ptr)
+    }
+
+    public static func shellUpgradeIfEnabled(home: String) throws -> Bool {
+        let ptr = home.withCString { claudock_shell_upgrade_if_enabled_json($0) }
+        return try decodeEnvelope(ptr)
+    }
+
+    // MARK: Token Policy
+
+    public static func isInferenceTokenRequired(home: String) throws -> Bool {
+        let ptr = home.withCString { claudock_require_token_status_json($0) }
+        return try decodeEnvelope(ptr)
+    }
+
+    public static func setInferenceTokenRequired(_ required: Bool, home: String) throws {
+        struct Req: Encodable { let home: String; let required: Bool }
+        let _: Bool = try callJSON(
+            Req(home: home, required: required),
+            claudock_require_token_set_json
+        )
+    }
+
+    // MARK: Helpers
+
+    private static func callJSON<Req: Encodable, Res: Decodable>(
+        _ request: Req,
+        _ fn: (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+    ) throws -> Res {
         let encoded = try JSONEncoder().encode(request)
         guard let requestJSON = String(data: encoded, encoding: .utf8) else {
             throw KernelError(code: "invalid_json", message: "could not encode request")
         }
-        let ptr = requestJSON.withCString { reqPtr in
-            claudock_fetch_usage_pass_json(reqPtr)
-        }
+        let ptr = requestJSON.withCString { fn($0) }
         return try decodeEnvelope(ptr)
     }
 

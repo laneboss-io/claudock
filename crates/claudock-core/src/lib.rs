@@ -5,20 +5,41 @@
 //! Swift application and cross-platform CLI.
 
 pub mod credentials;
+pub mod credit;
 pub mod oauth;
+pub mod policy;
 pub mod profile;
+pub mod secrets;
+pub mod shell;
 pub mod usage;
 
 pub use credentials::{
     CredentialSource, CredentialStore, Credentials, StoredCredentials, SubscriptionPlan,
 };
+pub use credit::{
+    APICreditAdjustment, APICreditAmount, APICreditError, APICreditEvents, APICreditRequest,
+    APICreditStatus, APICreditStore, CreditDecimal,
+};
 pub use oauth::{
     ClaudeCredentialLock, CredentialRefresher, OAuthRefresh, OAuthRefreshResult,
     RefreshAttemptStore, RefreshDependencies,
 };
-pub use profile::{
-    EndpointConfiguration, Profile, ProfileAuthKind, ProfileStore, VertexConfiguration,
+pub use policy::{
+    CLAUDE_EXECUTABLE_KEY, ClaudeExecutable, InferenceTokenPolicy, InferenceTokenPolicyError,
+    LaunchCredential, PREFERENCES_DOMAIN, REQUIRE_INFERENCE_TOKEN_KEY,
 };
+pub use profile::{
+    EndpointConfiguration, EndpointError, ManagementError, PreparedWorkspace, Profile,
+    ProfileAuthKind, ProfileDiscovery, ProfileManager, ProfileStore, SharedProfileWorkspace,
+    SubscriptionConfiguration, VertexConfiguration,
+};
+pub use secrets::{
+    APIKeyError, APIKeyStore, ConsoleAPIKey, ConsoleLogin, ConsoleLoginError, EndpointAPIKey,
+    EndpointKeyError, EndpointKeyStore, MintAccountIdentity, MintToken, MintTokenError,
+    MintTokenProvenance, MintTokenStatus, MintTokenStore, ProfileKeychainItem,
+    ProfileKeychainItemKind, ProfileKeychainItems, ProfileKeychainLookup, is_control_or_format,
+};
+pub use shell::{ShellIntegration, ShellIntegrationError};
 pub use usage::{
     AccountAvailability, UsageCache, UsageCacheContents, UsageCacheEntry, UsageClient,
     UsageDisplayWindows, UsageFetcher, UsageHeadroom, UsageReading, UsageResult, UsageRow,
@@ -29,6 +50,11 @@ use std::fmt;
 
 /// Kernel version used in HTTP User-Agent headers and CLI version output.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Single-quote a value for POSIX / zsh shells, matching `LaunchCommand.quote` in Swift.
+pub fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
 
 /// Errors intentionally avoid embedding secret values or HTTP response bodies.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -8,8 +8,26 @@ final class ClaudockCoreTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("claudock-ffi-swift-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
         defer { try? FileManager.default.removeItem(at: root) }
         try body(root)
+    }
+
+    private func withFileCredentialStore(in home: URL, _ body: () throws -> Void) throws {
+        let claudock = home.appendingPathComponent("Library/Application Support/Claudock", isDirectory: true)
+        try FileManager.default.createDirectory(at: claudock, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: claudock.path)
+        let storePath = claudock.appendingPathComponent("credentials.json").path
+        let previous = ProcessInfo.processInfo.environment["CLAUDOCK_CREDENTIAL_STORE"]
+        setenv("CLAUDOCK_CREDENTIAL_STORE", "file:\(storePath)", 1)
+        defer {
+            if let previous {
+                setenv("CLAUDOCK_CREDENTIAL_STORE", previous, 1)
+            } else {
+                unsetenv("CLAUDOCK_CREDENTIAL_STORE")
+            }
+        }
+        try body()
     }
 
     func testABIVersionAndServiceNameParity() throws {
@@ -19,7 +37,6 @@ final class ClaudockCoreTests: XCTestCase {
             "Claude Code-credentials"
         )
 
-        // NFD vs NFC paths must yield identical Swift SHA-256 service names.
         let nfd = "/Users/test/cafe\u{0301}"
         let nfc = "/Users/test/caf\u{00e9}"
         let expectedHash = SHA256.hash(data: Data(nfc.utf8))
@@ -105,7 +122,7 @@ final class ClaudockCoreTests: XCTestCase {
             let claudock = home.appendingPathComponent("Library/Application Support/Claudock", isDirectory: true)
             try FileManager.default.createDirectory(at: claudock, withIntermediateDirectories: true)
 
-            let now = Date(timeIntervalSince1970: 1_800_000_000) // 2027-01-15T08:00:00.000Z
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
             let cacheJSON = """
             {
               "version": 1,
@@ -154,7 +171,6 @@ final class ClaudockCoreTests: XCTestCase {
             XCTAssertEqual(alpha.reading?.windows.first?.percent, 42.5)
             XCTAssertEqual(alpha.rateLimits, 2)
             XCTAssertEqual(alpha.retryAt, Date(timeIntervalSince1970: 1_800_000_300))
-            // Future reading (> now + 60s) with no cooldown is filtered out.
             XCTAssertNil(cache.profiles["Claude Code-credentials-11111111"])
         }
     }
@@ -241,6 +257,135 @@ final class ClaudockCoreTests: XCTestCase {
                 let kernelErr = error as? KernelError
                 XCTAssertNotNil(kernelErr)
                 XCTAssertEqual(kernelErr?.code, "invalid_response")
+            }
+        }
+    }
+
+    func testProfileCRUDAndShellImportThroughFFI() throws {
+        try withTempHome { home in
+            try withFileCredentialStore(in: home) {
+                let sub = try ClaudockKernel.addProfile(name: "work", home: home.path)
+                XCTAssertEqual(sub.command, "claude-work")
+                XCTAssertTrue(sub.managed)
+
+                let api = try ClaudockKernel.addAPIKeyProfile(
+                    name: "console",
+                    apiKey: "sk-ant-api03-test_key_123",
+                    home: home.path
+                )
+                XCTAssertEqual(api.authKind, "apiKey")
+                XCTAssertTrue(try ClaudockKernel.apiKeyStatus(profile: api, home: home.path).saved)
+
+                let login = try ClaudockKernel.addConsoleLoginProfile(name: "org", home: home.path)
+                XCTAssertEqual(login.authKind, "consoleLogin")
+
+                let ep = try ClaudockKernel.addEndpointProfile(
+                    name: "deepseek",
+                    baseURL: "https://api.deepseek.com/anthropic",
+                    model: "deepseek-flash",
+                    behavesAs: "claude-sonnet-4-6",
+                    apiKey: "ds-live-secret-999",
+                    home: home.path
+                )
+                XCTAssertEqual(ep.authKind, "endpoint")
+                XCTAssertTrue(try ClaudockKernel.endpointKeyStatus(profile: ep, home: home.path).saved)
+
+                let vx = try ClaudockKernel.addVertexProfile(
+                    name: "gcp",
+                    project: "my-gcp-project",
+                    region: "us-east5",
+                    home: home.path
+                )
+                XCTAssertEqual(vx.authKind, "vertex")
+                XCTAssertEqual(vx.vertex?.project, "my-gcp-project")
+
+                let cx = try ClaudockKernel.addCodexProfile(name: "ops", home: home.path)
+                XCTAssertEqual(cx.command, "codex-ops")
+                XCTAssertEqual(cx.authKind, "codex")
+
+                // Rename keeps registryID and configDirectory.
+                let renamed = try ClaudockKernel.renameProfile(sub, to: "studio", home: home.path)
+                XCTAssertEqual(renamed.command, "claude-studio")
+                XCTAssertEqual(renamed.registryID, sub.registryID)
+                XCTAssertEqual(renamed.configDirectory, sub.configDirectory)
+
+                // Lookup finds saved API key item in file credential store.
+                let lookup = try ClaudockKernel.lookupProfileKeychainItems(profile: api, home: home.path)
+                XCTAssertEqual(lookup.existing.map(\.kind), ["apiKey"])
+                XCTAssertTrue(lookup.unchecked.isEmpty)
+
+                // Remove removes entry while preserving folder.
+                try ClaudockKernel.removeProfile(vx, home: home.path)
+                XCTAssertTrue(FileManager.default.fileExists(atPath: vx.configDirectory))
+
+                // Shell import picks up newly added .zshrc wrapper.
+                let extraDir = home.appendingPathComponent("shell-imported", isDirectory: true)
+                try FileManager.default.createDirectory(at: extraDir, withIntermediateDirectories: true)
+                let zshrc = "alias claude-shell='CLAUDE_CONFIG_DIR=\(extraDir.path) claude'\n"
+                try Data(zshrc.utf8).write(to: home.appendingPathComponent(".zshrc"))
+                let imported = try ClaudockKernel.importShellProfiles(home: home.path)
+                XCTAssertTrue(imported.contains(where: { $0.command == "claude-shell" }))
+            }
+        }
+    }
+
+    func testSecretsCreditPolicyAndShellIntegrationThroughFFI() throws {
+        try withTempHome { home in
+            try withFileCredentialStore(in: home) {
+                let sub = try ClaudockKernel.addProfile(name: "sub", home: home.path)
+                let con = try ClaudockKernel.addConsoleLoginProfile(name: "billing", home: home.path)
+
+                // ConsoleLogin org name + status.
+                let state = ["oauthAccount": ["organizationName": "Acme\u{202E} Labs"]]
+                let stateData = try JSONSerialization.data(withJSONObject: state)
+                try stateData.write(to: URL(fileURLWithPath: con.configDirectory).appendingPathComponent(".claude.json"))
+                let conStatus = try ClaudockKernel.consoleLoginStatus(profile: con, home: home.path)
+                XCTAssertFalse(conStatus.signedIn)
+                XCTAssertEqual(conStatus.organizationName, "Acme Labs")
+
+                // MintToken import -> status -> delete round-trip.
+                let mt0 = try ClaudockKernel.mintTokenStatus(profile: sub, home: home.path)
+                XCTAssertEqual(mt0.status, "none")
+                let future = Date(timeIntervalSince1970: 1_900_000_000)
+                let mt1 = try ClaudockKernel.importMintToken(
+                    "sk-ant-oat01-ffi_test_token_123",
+                    profile: sub,
+                    expiresAt: future,
+                    home: home.path
+                )
+                XCTAssertEqual(mt1.status, "pasted-unverified")
+                let mt2 = try ClaudockKernel.mintTokenStatus(profile: sub, home: home.path)
+                XCTAssertEqual(mt2.status, "pasted-unverified")
+                let del = try ClaudockKernel.deleteMintToken(profile: sub, home: home.path)
+                XCTAssertTrue(del.deleted)
+                XCTAssertEqual(try ClaudockKernel.mintTokenStatus(profile: sub, home: home.path).status, "none")
+
+                // Credit ledger get nil -> set -> get round-trip.
+                XCTAssertNil(try ClaudockKernel.getCreditStatus(profile: con, home: home.path))
+                let setCredit = try ClaudockKernel.setCreditBalance("187.42", profile: con, home: home.path)
+                XCTAssertEqual(setCredit.balanceText, "$187.42")
+                XCTAssertEqual(setCredit.usageWindow, "Credit · $187.42 of $187.42 left")
+                XCTAssertFalse(setCredit.isLow)
+                let gotCredit = try XCTUnwrap(try ClaudockKernel.getCreditStatus(profile: con, home: home.path))
+                XCTAssertEqual(gotCredit.leftText, "$187.42")
+
+                // Policy round-trip (isolated plist under temp home).
+                XCTAssertFalse(try ClaudockKernel.isInferenceTokenRequired(home: home.path))
+                try ClaudockKernel.setInferenceTokenRequired(true, home: home.path)
+                XCTAssertTrue(try ClaudockKernel.isInferenceTokenRequired(home: home.path))
+                try ClaudockKernel.setInferenceTokenRequired(false, home: home.path)
+                XCTAssertFalse(try ClaudockKernel.isInferenceTokenRequired(home: home.path))
+
+                // Shell integration enable -> status -> upgrade -> disable round-trip.
+                let fakeCLI = home.appendingPathComponent("claudock-bin")
+                try Data("#!/bin/sh\nexit 0\n".utf8).write(to: fakeCLI)
+                try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCLI.path)
+                XCTAssertFalse(try ClaudockKernel.shellStatus(home: home.path))
+                try ClaudockKernel.shellEnable(cliPath: fakeCLI.path, home: home.path)
+                XCTAssertTrue(try ClaudockKernel.shellStatus(home: home.path))
+                XCTAssertFalse(try ClaudockKernel.shellUpgradeIfEnabled(home: home.path))
+                try ClaudockKernel.shellDisable(home: home.path)
+                XCTAssertFalse(try ClaudockKernel.shellStatus(home: home.path))
             }
         }
     }

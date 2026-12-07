@@ -76,10 +76,13 @@ public enum CredentialStore {
         try runSecurity(service: service, timeout: 15)
     }
 
-    static func runSecurity(service: String, timeout: TimeInterval) throws -> (data: Data, status: Int32) {
+    /// `account` and `keychainPath` default to the signed-in user and the default search list.
+    /// Tests pass a temporary keychain file so they never read the user's login Keychain.
+    static func runSecurity(service: String, timeout: TimeInterval, account: String = NSUserName(),
+                            keychainPath: String? = nil) throws -> (data: Data, status: Int32) {
         let process = Process(); let pipe = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        process.arguments = ["find-generic-password", "-a", NSUserName(), "-s", service, "-w"]
+        process.arguments = ["find-generic-password", "-a", account, "-s", service, "-w"] + (keychainPath.map { [$0] } ?? [])
         process.standardOutput = pipe; process.standardError = FileHandle.nullDevice
         let deadline = DispatchWorkItem { if process.isRunning { process.terminate() } }
         do { try process.run() } catch { throw MonitorError.keychainLocked }

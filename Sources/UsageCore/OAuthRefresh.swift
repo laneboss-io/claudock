@@ -60,7 +60,16 @@ struct OAuthRefreshResult: Sendable {
         oauth["scopes"] = scopes
         if let refreshTokenExpiresAt { oauth["refreshTokenExpiresAt"] = refreshTokenExpiresAt.timeIntervalSince1970 * 1000 }
         root["claudeAiOauth"] = oauth
-        return try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys, .withoutEscapingSlashes])
+        let serialized = try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys, .withoutEscapingSlashes])
+        // `security find-generic-password -w` prints hex instead of JSON when any byte is outside
+        // printable ASCII, and Claude Code cannot parse that. Like Claude Code, escape every UTF-16
+        // code unit outside 0x20...0x7E as \uXXXX so the saved document is always plain ASCII.
+        var escaped = [UInt8](); escaped.reserveCapacity(serialized.count)
+        for unit in String(decoding: serialized, as: UTF8.self).utf16 {
+            if (0x20...0x7E).contains(unit) { escaped.append(UInt8(unit)) }
+            else { escaped.append(contentsOf: String(format: "\\u%04x", unit).utf8) }
+        }
+        return Data(escaped)
     }
 }
 

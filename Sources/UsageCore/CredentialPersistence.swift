@@ -22,6 +22,14 @@ extension CredentialStore {
         try readStored(profile: profile, securityRead: runSecurity)
     }
 
+    /// Reads the item of another account or keychain file, so tests exercise the production path
+    /// against a temporary keychain instead of the user's login Keychain.
+    static func readStored(profile: Profile, account: String, keychainPath: String?) throws -> StoredCredentials {
+        try readStored(profile: profile, securityRead: {
+            try runSecurity(service: $0, timeout: 15, account: account, keychainPath: keychainPath)
+        })
+    }
+
     /// Reads one exact backend. A locked or malformed Keychain item never selects plaintext.
     /// The injectable boundary keeps tests away from the user's Keychain.
     static func readStored(profile: Profile,
@@ -46,12 +54,13 @@ extension CredentialStore {
 
     /// The caller must hold Claude's shared storage-write lock. Passing the original data
     /// checks write access without changing credential content or replacing the file inode.
-    static func writeStored(_ data: Data, replacing record: StoredCredentials) throws {
+    static func writeStored(_ data: Data, replacing record: StoredCredentials,
+                            account: String = NSUserName(), keychainPath: String? = nil) throws {
         guard data.count <= credentialSizeLimit, (try? Credentials.parse(data)) != nil else { throw MonitorError.credentialWriteFailed }
         switch record.source {
         case .keychain(let service):
             guard service == serviceName(for: record.profile) else { throw MonitorError.credentialChanged }
-            try updateExistingKeychain(data, record: record, service: service)
+            try updateExistingKeychain(data, record: record, service: service, account: account, keychainPath: keychainPath)
         case .file(let path, let device, let inode):
             let expected = URL(fileURLWithPath: record.profile.configDirectory).appendingPathComponent(".credentials.json").path
             guard path == expected else { throw MonitorError.credentialChanged }
@@ -84,62 +93,47 @@ extension CredentialStore {
         return decoded
     }
 
-    /// Commands are interpreted by security's own REPL, never by a shell. Match Claude's
-    /// bounded stdin route; never place credential data in argv or fall back to that route.
-    static func securityWriteCommand(_ data: Data, account: String, service: String) throws -> Data {
+    private static func validateKeychainSelectors(account: String, service: String, keychainPath: String?) throws {
         let allowedAccount = #"\A[a-zA-Z0-9._-]+\z"#
         let allowedService = #"\AClaude Code-credentials(?:-[a-f0-9]{8})?\z"#
         guard account.range(of: allowedAccount, options: .regularExpression) != nil,
               service.range(of: allowedService, options: .regularExpression) != nil,
               !account.utf8.contains(10), !account.utf8.contains(13),
-              !service.utf8.contains(10), !service.utf8.contains(13) else { throw MonitorError.credentialWriteFailed }
-        let prefix = "add-generic-password -U -a \"\(account)\" -s \"\(service)\" -X \""
-        let suffix = "\"\n"
-        guard data.count <= 2016, prefix.utf8.count + data.count * 2 + suffix.utf8.count <= 4032 else {
+              !service.utf8.contains(10), !service.utf8.contains(13),
+              !account.utf8.contains(0), !service.utf8.contains(0),
+              keychainPath.map({ $0.hasPrefix("/") && !$0.utf8.contains(0) }) ?? true else {
             throw MonitorError.credentialWriteFailed
         }
-        return Data((prefix + data.map { String(format: "%02x", $0) }.joined() + suffix).utf8)
     }
 
-    private static func updateExistingKeychain(_ data: Data, record: StoredCredentials, service: String) throws {
-        let command = try securityWriteCommand(data, account: NSUserName(), service: service)
-        let identity = try existingKeychainIdentity(service: service)
-        let current = try rereadKeychainForWrite(service: service)
+    /// Replaces the value of the one existing item. `account` and `keychainPath` default to the signed-in user and
+    /// the default search list; tests pass a temporary keychain file.
+    static func updateExistingKeychain(_ data: Data, record: StoredCredentials, service: String,
+                                       account: String = NSUserName(), keychainPath: String? = nil) throws {
+        try validateKeychainSelectors(account: account, service: service, keychainPath: keychainPath)
+        try requireUnlockedKeychain(at: keychainPath)
+        let identity = try existingKeychainIdentity(service: service, account: account, keychainPath: keychainPath)
+        let current = try rereadKeychainForWrite(service: service, account: account, keychainPath: keychainPath)
         guard sameCredentialJSON(current, record.data),
-              try existingKeychainIdentity(service: service) == identity else { throw MonitorError.credentialChanged }
-        // security -U has an upsert primitive. Claude's shared storage lock plus these
-        // before/after guards coordinate normal writers; this is not an unconditional
-        // no-recreation guarantee against another process bypassing that lock.
-        let process = Process(), input = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        process.arguments = ["-i"]
-        process.standardInput = input
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else { throw MonitorError.credentialWriteFailed }
-        let deadline = DispatchWorkItem { if process.isRunning { process.terminate() } }
-        do { try process.run() } catch { throw MonitorError.credentialWriteFailed }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 2, execute: deadline)
-        defer { deadline.cancel(); try? input.fileHandleForWriting.close() }
-        do {
-            try input.fileHandleForWriting.write(contentsOf: command)
-            try input.fileHandleForWriting.close()
-        } catch {
-            if process.isRunning { process.terminate() }
-            process.waitUntilExit()
-            throw MonitorError.credentialWriteFailed
+              try existingKeychainIdentity(service: service, account: account, keychainPath: keychainPath) == identity else { throw MonitorError.credentialChanged }
+        // Update the existing item in place by its persistent reference: no size ceiling, no
+        // secret in argv or a pipe, the item's ACL stays as Claude Code created it, and an item
+        // deleted since the check above is reported, never recreated (unlike `security -U`).
+        try withKeychainInteractionDisabled {
+            let query: [String: Any] = [kSecValuePersistentRef as String: identity,
+                                         kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail]
+            let attributes: [String: Any] = [kSecValueData as String: data]
+            let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+            if status == errSecItemNotFound { throw MonitorError.credentialChanged }
+            guard status == errSecSuccess else { throw MonitorError.credentialWriteFailed }
         }
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { throw MonitorError.credentialWriteFailed }
-        guard try existingKeychainIdentity(service: service) == identity else { throw MonitorError.credentialChanged }
-        let saved = try rereadKeychainForWrite(service: service)
-        guard saved == data, try existingKeychainIdentity(service: service) == identity else { throw MonitorError.credentialChanged }
-        // If identity changed, preserve the replacement. It cannot be attributed safely
-        // to this command, even when it happens to contain the bytes we attempted to save.
+        guard try existingKeychainIdentity(service: service, account: account, keychainPath: keychainPath) == identity else { throw MonitorError.credentialChanged }
+        let saved = try rereadKeychainForWrite(service: service, account: account, keychainPath: keychainPath)
+        guard saved == data, try existingKeychainIdentity(service: service, account: account, keychainPath: keychainPath) == identity else { throw MonitorError.credentialChanged }
     }
 
-    private static func rereadKeychainForWrite(service: String) throws -> Data {
-        let result = try runSecurity(service: service, timeout: 2)
+    private static func rereadKeychainForWrite(service: String, account: String, keychainPath: String?) throws -> Data {
+        let result = try runSecurity(service: service, timeout: 2, account: account, keychainPath: keychainPath)
         if result.status == 44 { throw MonitorError.credentialChanged }
         guard result.status == 0 else { throw MonitorError.credentialWriteFailed }
         do { return try decodeStoredJSON(result.data) }
@@ -154,25 +148,59 @@ extension CredentialStore {
         return firstCanonical == secondCanonical
     }
 
-    private static func existingKeychainIdentity(service: String) throws -> Data {
+    /// `security -w` waits on an unlock dialog when its keychain is locked, so check the lock state first
+    /// and fail at once. `path` names a test's keychain file; nil means the default keychain.
+    private static func requireUnlockedKeychain(at path: String?) throws {
+        let keychain = try openKeychain(at: path)
+        var status: SecKeychainStatus = 0
+        guard SecKeychainGetStatus(keychain, &status) == errSecSuccess,
+              status & SecKeychainStatus(kSecUnlockStateStatus) != 0 else { throw MonitorError.credentialWriteFailed }
+    }
+
+    /// The keychain file a test passes in, or nil for the default search list.
+    private static func openKeychain(at path: String?) throws -> SecKeychain? {
+        guard let path else { return nil }
+        var keychain: SecKeychain?
+        guard path.withCString({ SecKeychainOpen($0, &keychain) }) == errSecSuccess, keychain != nil else {
+            throw MonitorError.credentialWriteFailed
+        }
+        return keychain
+    }
+
+    /// The persistent reference of the existing item. A missing item is `.credentialChanged`, never created.
+    static func existingKeychainIdentity(service: String, account: String = NSUserName(), keychainPath: String? = nil) throws -> Data {
+        try validateKeychainSelectors(account: account, service: service, keychainPath: keychainPath)
+        // Reference-only lookup avoids secret-read ACL prompts. Serialize and restore legacy
+        // Keychain's process-wide interaction setting around the native query.
+        return try withKeychainInteractionDisabled {
+            var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                       kSecAttrService as String: service, kSecAttrAccount as String: account,
+                                       kSecMatchLimit as String: kSecMatchLimitOne,
+                                       kSecReturnPersistentRef as String: true,
+                                       kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail]
+            if let keychain = try openKeychain(at: keychainPath) { query[kSecMatchSearchList as String] = [keychain] }
+            var result: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &result)
+            if status == errSecItemNotFound { throw MonitorError.credentialChanged }
+            guard status == errSecSuccess, let identity = result as? Data, !identity.isEmpty else {
+                throw MonitorError.credentialWriteFailed
+            }
+            return identity
+        }
+    }
+
+    private static func withKeychainInteractionDisabled<T>(_ operation: () throws -> T) throws -> T {
         keychainInteractionLock.lock()
         defer { keychainInteractionLock.unlock() }
-        // Reference-only lookup avoids secret-read ACL prompts. Serialize and restore
-        // legacy Keychain's process-wide interaction setting around the native query.
         var allowed: DarwinBoolean = false
-        guard SecKeychainGetUserInteractionAllowed(&allowed) == errSecSuccess,
-              SecKeychainSetUserInteractionAllowed(false) == errSecSuccess else { throw MonitorError.credentialWriteFailed }
-        defer { SecKeychainSetUserInteractionAllowed(allowed.boolValue) }
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-                                   kSecAttrService as String: service, kSecAttrAccount as String: NSUserName(),
-                                   kSecMatchLimit as String: kSecMatchLimitOne,
-                                   kSecReturnPersistentRef as String: true,
-                                   kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail]
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { throw MonitorError.credentialChanged }
-        guard status == errSecSuccess, let identity = result as? Data, !identity.isEmpty else { throw MonitorError.credentialWriteFailed }
-        return identity
+        guard SecKeychainGetUserInteractionAllowed(&allowed) == errSecSuccess else {
+            throw MonitorError.credentialWriteFailed
+        }
+        defer { _ = SecKeychainSetUserInteractionAllowed(allowed.boolValue) }
+        guard SecKeychainSetUserInteractionAllowed(false) == errSecSuccess else {
+            throw MonitorError.credentialWriteFailed
+        }
+        return try operation()
     }
 
     private static func updateExistingFile(_ data: Data, record: StoredCredentials, path: String, device: UInt64, inode: UInt64) throws {

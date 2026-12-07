@@ -150,6 +150,23 @@ final class OAuthRefreshTests: XCTestCase {
         XCTAssertEqual(rotated.refreshTokenExpiresAt, Self.instant.addingTimeInterval(86400))
     }
 
+    func testMergedCredentialIsPrintableAsciiSoSecurityPrintsJSONInsteadOfHex() throws {
+        // Every UTF-16 code unit outside 0x20...0x7E, even DEL, controls and non-BMP text, is escaped
+        // like Claude Code does; otherwise `security find-generic-password -w` prints hex.
+        let tricky = "採樣🌿 quote\" back\\slash slash/ tab\t newline\n bell\u{7} del\u{7f} separator\u{2028}"
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: credentialData()) as? [String: Any])
+        root["mcpOAuth"] = ["fixture-server": ["note": tricky]]
+        let data = try JSONSerialization.data(withJSONObject: root)
+        let rotated = try OAuthRefreshResult.parse(Data(#"{"access_token":"fixture-new-access","expires_in":7200}"#.utf8),
+                                                   previous: try Credentials.parse(data), now: Self.instant)
+        let merged = try rotated.merging(into: data)
+        XCTAssertTrue(merged.allSatisfy { (0x20...0x7E).contains($0) }, "non-ASCII byte in merged credential")
+        XCTAssertTrue(String(decoding: merged, as: UTF8.self).contains(["63a1", "6a23", "d83c", "df3f"].map { #"\u"# + $0 }.joined()))
+        let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: merged) as? [String: Any])
+        XCTAssertEqual((parsed["mcpOAuth"] as? [String: Any])?["fixture-server"] as? NSDictionary, ["note": tricky] as NSDictionary)
+        XCTAssertEqual((parsed["claudeAiOauth"] as? [String: Any])?["accessToken"] as? String, "fixture-new-access")
+    }
+
     func testOmittedRotationAndScopesPreservePreviousValues() throws {
         let expiry = Self.instant.addingTimeInterval(86400)
         let previous = try Credentials.parse(credentialData(refreshExpiry: expiry))

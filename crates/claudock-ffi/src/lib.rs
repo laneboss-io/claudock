@@ -2,12 +2,13 @@ use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use claudock_core::profile::service_name;
 use claudock_core::{
     APICreditAmount, APICreditError, APICreditStatus, APICreditStore, APIKeyError, APIKeyStore,
-    ConsoleAPIKey, ConsoleLogin, ConsoleLoginError, CredentialStore, EndpointAPIKey,
-    EndpointConfiguration, EndpointError, EndpointKeyError, EndpointKeyStore, InferenceTokenPolicy,
-    InferenceTokenPolicyError, ManagementError, MintTokenError, MintTokenStatus, MintTokenStore,
-    MonitorError, Profile, ProfileAuthKind, ProfileKeychainItems, ProfileManager, ProfileStore,
-    ShellIntegration, ShellIntegrationError, UsageCache, UsageCacheContents, UsageClient,
-    UsageFetcher, UsageReading, UsageResult, VertexConfiguration,
+    ClaudeExecutable, ConsoleAPIKey, ConsoleLogin, ConsoleLoginError, CredentialStore,
+    EndpointAPIKey, EndpointConfiguration, EndpointError, EndpointKeyError, EndpointKeyStore,
+    InferenceTokenPolicy, InferenceTokenPolicyError, LaunchCommand, ManagementError,
+    MintTokenError, MintTokenStatus, MintTokenStore, MonitorError, Profile, ProfileAuthKind,
+    ProfileKeychainItems, ProfileManager, ProfileStore, ShellIntegration, ShellIntegrationError,
+    UsageCache, UsageCacheContents, UsageClient, UsageFetcher, UsageReading, UsageResult,
+    VertexConfiguration,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -956,6 +957,65 @@ pub unsafe extern "C" fn claudock_require_token_set_json(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Launch & Executable Resolution FFI Exports
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct ClaudeExecutableRequest {
+    home: String,
+    #[serde(default, rename = "pathEnv")]
+    path_env: Option<String>,
+    #[serde(default, rename = "customPath")]
+    custom_path: Option<String>,
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_claude_executable_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    run_envelope(|| {
+        let req: ClaudeExecutableRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let path = ClaudeExecutable::find(
+            req.path_env.as_deref(),
+            req.custom_path.as_deref(),
+            &req.home,
+        );
+        Ok(json!({ "path": path }))
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct LaunchScriptRequest {
+    profile: Profile,
+    executable: String,
+    #[serde(default)]
+    arguments: Vec<String>,
+    #[serde(rename = "workingDirectory")]
+    working_directory: String,
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn claudock_launch_script_json(request_json: *const c_char) -> *mut c_char {
+    run_envelope(|| {
+        let req: LaunchScriptRequest =
+            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
+        let script = LaunchCommand::script(
+            &req.profile,
+            &req.executable,
+            &req.arguments,
+            &req.working_directory,
+        )
+        .map_err(monitor_err)?;
+        Ok(json!(script))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1047,5 +1107,41 @@ mod tests {
 
         let sh0 = unsafe { take_json(claudock_shell_status_json(home_c.as_ptr())) };
         assert_eq!(sh0["ok"], false);
+
+        // Claude executable & launch script FFI exports.
+        let fake_claude = dir.path().join("fake-claude");
+        std::fs::write(&fake_claude, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(
+            &fake_claude,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let exe_req = CString::new(
+            json!({
+                "home": home,
+                "pathEnv": "/nonexistent",
+                "customPath": fake_claude.to_str().unwrap(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let exe_res = unsafe { take_json(claudock_claude_executable_json(exe_req.as_ptr())) };
+        assert_eq!(exe_res["ok"]["path"], fake_claude.to_str().unwrap());
+
+        let script_req = CString::new(
+            json!({
+                "profile": renamed["ok"],
+                "executable": "/usr/local/bin/claudock",
+                "arguments": ["launch-bound", "id1", "Claude Code-credentials", "run", "--", "-p", "hi"],
+                "workingDirectory": home,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let script_res = unsafe { take_json(claudock_launch_script_json(script_req.as_ptr())) };
+        let script_text = script_res["ok"].as_str().unwrap();
+        assert!(script_text.starts_with("#!/bin/zsh\n"));
+        assert!(script_text.contains("CLAUDE_CONFIG_DIR="));
+        assert!(script_text.contains("'launch-bound'"));
     }
 }

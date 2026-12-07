@@ -1,5 +1,5 @@
 use crate::profile::{Profile, ProfileAuthKind};
-use crate::secrets::{MintTokenStore, uses_file_credential_store};
+use crate::secrets::{MintTokenError, MintTokenStore, uses_file_credential_store};
 use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use std::collections::HashSet;
@@ -27,6 +27,7 @@ pub enum LaunchCredential {
     ConsoleLogin,
     EndpointKey,
     Vertex,
+    Codex,
     InferenceToken(String),
     ProfileLogin,
 }
@@ -36,6 +37,7 @@ pub enum InferenceTokenPolicyError {
     TokenRequired(String),
     PreferenceNotSaved,
     PreferenceUnreadable,
+    MintToken(MintTokenError),
 }
 
 impl InferenceTokenPolicyError {
@@ -44,6 +46,7 @@ impl InferenceTokenPolicyError {
             Self::TokenRequired(_) => "token_required",
             Self::PreferenceNotSaved => "preference_not_saved",
             Self::PreferenceUnreadable => "preference_unreadable",
+            Self::MintToken(err) => err.code(),
         }
     }
 }
@@ -61,6 +64,7 @@ impl fmt::Display for InferenceTokenPolicyError {
             Self::PreferenceUnreadable => {
                 f.write_str("Claudock could not read the inference token requirement. Try again.")
             }
+            Self::MintToken(err) => fmt::Display::fmt(err, f),
         }
     }
 }
@@ -111,7 +115,20 @@ impl InferenceTokenPolicy {
         })
     }
 
-    pub fn launch_credential_with<F, E>(
+    pub fn launch_credential_with_policy(
+        profile: &Profile,
+        claude_arguments: &[String],
+        sign_in: bool,
+        require_token: bool,
+        home: impl AsRef<Path>,
+        now: DateTime<Utc>,
+    ) -> Result<LaunchCredential, InferenceTokenPolicyError> {
+        Self::launch_credential_with(profile, claude_arguments, sign_in, require_token, |p| {
+            MintTokenStore::read_for_launch(p, home.as_ref(), now)
+        })
+    }
+
+    pub fn launch_credential_with<F>(
         profile: &Profile,
         claude_arguments: &[String],
         sign_in: bool,
@@ -119,7 +136,7 @@ impl InferenceTokenPolicy {
         read_launch_token: F,
     ) -> Result<LaunchCredential, InferenceTokenPolicyError>
     where
-        F: FnOnce(&Profile) -> Result<Option<String>, E>,
+        F: FnOnce(&Profile) -> Result<Option<String>, MintTokenError>,
     {
         if sign_in {
             return Ok(LaunchCredential::ProfileLogin);
@@ -129,7 +146,7 @@ impl InferenceTokenPolicy {
             ProfileAuthKind::Endpoint => return Ok(LaunchCredential::EndpointKey),
             ProfileAuthKind::ApiKey => return Ok(LaunchCredential::ConsoleAPIKey),
             ProfileAuthKind::ConsoleLogin => return Ok(LaunchCredential::ConsoleLogin),
-            ProfileAuthKind::Codex => return Ok(LaunchCredential::ProfileLogin),
+            ProfileAuthKind::Codex => return Ok(LaunchCredential::Codex),
             ProfileAuthKind::Subscription => {}
         }
         if claude_arguments.first().map(String::as_str) == Some("setup-token") {
@@ -139,7 +156,7 @@ impl InferenceTokenPolicy {
             return match read_launch_token(profile) {
                 Ok(Some(token)) => Ok(LaunchCredential::InferenceToken(token)),
                 Ok(None) => Ok(LaunchCredential::ProfileLogin),
-                Err(_) => Err(InferenceTokenPolicyError::TokenRequired(profile.name())),
+                Err(err) => Err(InferenceTokenPolicyError::MintToken(err)),
             };
         }
         match read_launch_token(profile) {
@@ -157,37 +174,52 @@ impl ClaudeExecutable {
         custom_path: Option<&str>,
         home: impl AsRef<Path>,
     ) -> Option<String> {
+        Self::find_program("claude", path_env, custom_path, home)
+    }
+
+    pub fn find_program(
+        program: &str,
+        path_env: Option<&str>,
+        custom_path: Option<&str>,
+        home: impl AsRef<Path>,
+    ) -> Option<String> {
         let home = home.as_ref();
         let home_str = home.to_string_lossy();
-        let mut candidates = vec![
-            format!("{home_str}/.local/bin/claude"),
-            "/opt/homebrew/bin/claude".to_owned(),
-            "/usr/local/bin/claude".to_owned(),
-            format!("{home_str}/.npm-global/bin/claude"),
-            format!("{home_str}/.bun/bin/claude"),
-        ];
-        let configured = custom_path
-            .map(str::to_owned)
-            .or_else(|| read_configured_executable(home));
-        if let Some(custom) = configured
-            && !custom.is_empty()
-        {
-            candidates.insert(0, custom);
+        let mut candidates = Vec::new();
+        if program == "claude" {
+            let configured = custom_path
+                .map(str::to_owned)
+                .or_else(|| read_configured_executable(home));
+            if let Some(custom) = configured
+                && !custom.is_empty()
+            {
+                candidates.push(custom);
+            }
         }
+        candidates.push(format!("{home_str}/.local/bin/{program}"));
         let path_val = path_env
             .map(str::to_owned)
             .or_else(|| env::var("PATH").ok())
             .unwrap_or_default();
-        for dir in path_val.split(':').filter(|s| !s.is_empty()) {
-            candidates.push(format!("{dir}/claude"));
+        for dir in path_val.split(':').filter(|s| s.starts_with('/')) {
+            candidates.push(format!("{dir}/{program}"));
         }
+        candidates.push(format!("/opt/homebrew/bin/{program}"));
+        candidates.push(format!("/usr/local/bin/{program}"));
+        candidates.push(format!("{home_str}/.npm-global/bin/{program}"));
+        candidates.push(format!("{home_str}/.bun/bin/{program}"));
+
+        let self_id = env::current_exe()
+            .ok()
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| (m.dev(), m.ino()));
         candidates
             .into_iter()
-            .find(|candidate| is_executable_file(candidate))
+            .find(|candidate| is_executable_file(candidate, self_id))
     }
 }
 
-fn is_executable_file(path: &str) -> bool {
+fn is_executable_file(path: &str, self_id: Option<(u64, u64)>) -> bool {
     if !path.starts_with('/') || path.as_bytes().contains(&0) {
         return false;
     }
@@ -195,6 +227,12 @@ fn is_executable_file(path: &str) -> bool {
         return false;
     };
     if !meta.is_file() {
+        return false;
+    }
+    if let Some((dev, ino)) = self_id
+        && meta.dev() == dev
+        && meta.ino() == ino
+    {
         return false;
     }
     let Ok(cpath) = CString::new(Path::new(path).as_os_str().as_bytes()) else {
@@ -933,5 +971,105 @@ mod tests {
         .unwrap();
         let found_pref = ClaudeExecutable::find(Some("/nonexistent"), None, dir.path());
         assert_eq!(found_pref.as_deref(), Some(custom.to_str().unwrap()));
+    }
+
+    #[test]
+    fn launch_credential_matches_swift_policy_and_auth_kinds() {
+        let mut sub = Profile::new("claude-alpha", "/synthetic/alpha");
+        sub.managed = true;
+
+        // Non-subscription kinds always map to their own credential without consulting mint.
+        for (kind, expected) in [
+            (ProfileAuthKind::ApiKey, LaunchCredential::ConsoleAPIKey),
+            (
+                ProfileAuthKind::ConsoleLogin,
+                LaunchCredential::ConsoleLogin,
+            ),
+            (ProfileAuthKind::Endpoint, LaunchCredential::EndpointKey),
+            (ProfileAuthKind::Vertex, LaunchCredential::Vertex),
+            (ProfileAuthKind::Codex, LaunchCredential::Codex),
+        ] {
+            let mut p = sub.clone();
+            p.auth_kind = kind;
+            for req in [false, true] {
+                let got = InferenceTokenPolicy::launch_credential_with(&p, &[], false, req, |_| {
+                    panic!("must not read mint token for {kind:?}")
+                })
+                .unwrap();
+                assert_eq!(got, expected);
+            }
+        }
+
+        // Sign-in and first-arg `setup-token` always use ProfileLogin.
+        for req in [false, true] {
+            assert_eq!(
+                InferenceTokenPolicy::launch_credential_with(&sub, &[], true, req, |_| {
+                    Err(MintTokenError::KeychainUnavailable)
+                })
+                .unwrap(),
+                LaunchCredential::ProfileLogin
+            );
+            assert_eq!(
+                InferenceTokenPolicy::launch_credential_with(
+                    &sub,
+                    &["setup-token".to_owned()],
+                    false,
+                    req,
+                    |_| Err(MintTokenError::TokenExpired),
+                )
+                .unwrap(),
+                LaunchCredential::ProfileLogin
+            );
+        }
+
+        // Require-token OFF: None falls back to ProfileLogin; errors propagate as MintToken(err).
+        assert_eq!(
+            InferenceTokenPolicy::launch_credential_with(&sub, &[], false, false, |_| Ok(None))
+                .unwrap(),
+            LaunchCredential::ProfileLogin
+        );
+        assert_eq!(
+            InferenceTokenPolicy::launch_credential_with(&sub, &[], false, false, |_| {
+                Ok(Some("tok-1".to_owned()))
+            })
+            .unwrap(),
+            LaunchCredential::InferenceToken("tok-1".to_owned())
+        );
+        assert_eq!(
+            InferenceTokenPolicy::launch_credential_with(&sub, &[], false, false, |_| {
+                Err(MintTokenError::TokenExpired)
+            }),
+            Err(InferenceTokenPolicyError::MintToken(
+                MintTokenError::TokenExpired
+            ))
+        );
+        assert_eq!(
+            InferenceTokenPolicy::launch_credential_with(&sub, &[], false, false, |_| {
+                Err(MintTokenError::AccountMismatch)
+            }),
+            Err(InferenceTokenPolicyError::MintToken(
+                MintTokenError::AccountMismatch
+            ))
+        );
+
+        // Require-token ON: missing or any error returns TokenRequired(name).
+        for outcome in [
+            Ok(None),
+            Err(MintTokenError::TokenExpired),
+            Err(MintTokenError::AccountMismatch),
+            Err(MintTokenError::KeychainUnavailable),
+        ] {
+            assert_eq!(
+                InferenceTokenPolicy::launch_credential_with(&sub, &[], false, true, |_| outcome),
+                Err(InferenceTokenPolicyError::TokenRequired("alpha".to_owned()))
+            );
+        }
+        assert_eq!(
+            InferenceTokenPolicy::launch_credential_with(&sub, &[], false, true, |_| {
+                Ok(Some("tok-2".to_owned()))
+            })
+            .unwrap(),
+            LaunchCredential::InferenceToken("tok-2".to_owned())
+        );
     }
 }

@@ -389,4 +389,31 @@ final class ClaudockCoreTests: XCTestCase {
             }
         }
     }
+
+    func testClaudeExecutableAndLaunchScriptThroughFFI() throws {
+        try withTempHome { home in
+            let fakeClaude = home.appendingPathComponent("fake-claude")
+            try Data("#!/bin/sh\nexit 0\n".utf8).write(to: fakeClaude)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeClaude.path)
+
+            let found = try ClaudockKernel.findClaudeExecutable(
+                home: home.path,
+                pathEnv: "/nonexistent",
+                customPath: fakeClaude.path
+            )
+            XCTAssertEqual(found, fakeClaude.path)
+
+            let profile = try ClaudockKernel.addProfile(name: "studio", home: home.path)
+            let script = try ClaudockKernel.launchScript(
+                profile: profile,
+                executable: "/usr/local/bin/claudock",
+                arguments: ["launch-bound", profile.registryID ?? "id", "Claude Code-credentials", "run", "--", "--resume", "abc"],
+                workingDirectory: home.path
+            )
+            XCTAssertTrue(script.hasPrefix("#!/bin/zsh\n"))
+            XCTAssertTrue(script.contains("-u 'ANTHROPIC_API_KEY'"))
+            XCTAssertTrue(script.contains("CLAUDE_CONFIG_DIR=\(profile.configDirectory)"))
+            XCTAssertTrue(script.contains("'--resume' 'abc'"))
+        }
+    }
 }

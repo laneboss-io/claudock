@@ -191,6 +191,10 @@ private struct CreditStatusBox: Decodable {
     let status: KernelCreditStatus?
 }
 
+private struct ExecutablePathBox: Decodable {
+    let path: String?
+}
+
 public enum ClaudockKernel {
     public static func abiVersion() -> UInt32 {
         claudock_abi_version()
@@ -595,6 +599,48 @@ public enum ClaudockKernel {
         let _: Bool = try callJSON(
             Req(home: home, required: required),
             claudock_require_token_set_json
+        )
+    }
+
+    // MARK: Launch & Executable Resolution
+
+    public static func findClaudeExecutable(
+        home: String,
+        pathEnv: String? = ProcessInfo.processInfo.environment["PATH"],
+        customPath: String? = nil
+    ) throws -> String? {
+        struct Req: Encodable {
+            let home: String
+            let pathEnv: String?
+            let customPath: String?
+        }
+        let box: ExecutablePathBox = try callJSON(
+            Req(home: home, pathEnv: pathEnv, customPath: customPath),
+            claudock_claude_executable_json
+        )
+        return box.path
+    }
+
+    public static func launchScript(
+        profile: KernelProfile,
+        executable: String,
+        arguments: [String],
+        workingDirectory: String
+    ) throws -> String {
+        struct Req: Encodable {
+            let profile: KernelProfile
+            let executable: String
+            let arguments: [String]
+            let workingDirectory: String
+        }
+        return try callJSON(
+            Req(
+                profile: profile,
+                executable: executable,
+                arguments: arguments,
+                workingDirectory: workingDirectory
+            ),
+            claudock_launch_script_json
         )
     }
 

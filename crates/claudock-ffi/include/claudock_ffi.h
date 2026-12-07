@@ -76,6 +76,18 @@ char *claudock_shell_upgrade_if_enabled_json(const char *home);
 char *claudock_require_token_status_json(const char *home);
 char *claudock_require_token_set_json(const char *request_json);
 
+// --- Launch & Executable Resolution ---
+
+/// Finds the Claude Code executable using custom preference, ~/.local/bin, PATH, and standard paths.
+/// `request_json`: {"home": "...", "pathEnv"?: "...", "customPath"?: "..."}
+/// Returns JSON envelope: {"ok": {"path": "..." | null}} or {"err": {"code": ..., "message": ...}}.
+char *claudock_claude_executable_json(const char *request_json);
+
+/// Builds a macOS Terminal `.command` launch script for GUI launches.
+/// `request_json`: {"profile": <Profile>, "executable": "...", "arguments": [...], "workingDirectory": "..."}
+/// Returns JSON envelope: {"ok": "<zsh script>"} or {"err": {"code": ..., "message": ...}}.
+char *claudock_launch_script_json(const char *request_json);
+
 #ifdef __cplusplus
 }
 #endif

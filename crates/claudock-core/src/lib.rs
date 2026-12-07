@@ -6,11 +6,15 @@
 
 pub mod credentials;
 pub mod credit;
+pub mod credit_launch;
+pub mod endpoint_launch;
+pub mod launch;
 pub mod oauth;
 pub mod policy;
 pub mod profile;
 pub mod secrets;
 pub mod shell;
+pub mod swap;
 pub mod usage;
 
 pub use credentials::{
@@ -20,6 +24,15 @@ pub use credit::{
     APICreditAdjustment, APICreditAmount, APICreditError, APICreditEvents, APICreditRequest,
     APICreditStatus, APICreditStore, CreditDecimal,
 };
+pub use credit_launch::{
+    APICreditCapture, APICreditLaunch, APICreditLaunchError, APICreditReceiver,
+};
+pub use endpoint_launch::{
+    ClaudeCommandLine, ClaudeOption, EndpointLaunch, EndpointLaunchError, EndpointSession,
+    EndpointSessionError, EndpointSessionOutcome, SessionRequest, SettingsOverride, StrictJSON,
+    is_telemetry_key,
+};
+pub use launch::{CLEARED_ENVIRONMENT, LaunchCommand};
 pub use oauth::{
     ClaudeCredentialLock, CredentialRefresher, OAuthRefresh, OAuthRefreshResult,
     RefreshAttemptStore, RefreshDependencies,
@@ -40,6 +53,7 @@ pub use secrets::{
     ProfileKeychainItemKind, ProfileKeychainItems, ProfileKeychainLookup, is_control_or_format,
 };
 pub use shell::{ShellIntegration, ShellIntegrationError};
+pub use swap::{SwapError, SwapOptions, SwapPlan, parse_swap_args, plan_swap, plan_swap_with};
 pub use usage::{
     AccountAvailability, UsageCache, UsageCacheContents, UsageCacheEntry, UsageClient,
     UsageDisplayWindows, UsageFetcher, UsageHeadroom, UsageReading, UsageResult, UsageRow,

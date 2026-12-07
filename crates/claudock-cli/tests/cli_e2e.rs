@@ -74,10 +74,21 @@ impl CliSandbox {
         extra_env: &[(&str, &str)],
         stdin_bytes: Option<&[u8]>,
     ) -> Output {
+        self.run_in_dir(self.home.path(), args, extra_env, stdin_bytes)
+    }
+
+    fn run_in_dir(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+        stdin_bytes: Option<&[u8]>,
+    ) -> Output {
         use std::io::Write as _;
         use std::process::Stdio;
         let mut cmd = Command::new(cli_bin());
         cmd.args(args)
+            .current_dir(cwd)
             .env_clear()
             .env("HOME", self.home.path())
             .env("PATH", "/usr/bin:/bin")
@@ -286,6 +297,7 @@ mod usage_http_e2e {
                 while !stop_c.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            stream.set_nonblocking(false).ok();
                             stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
                             let mut reader = BufReader::new(stream.try_clone().unwrap());
                             let mut req_line = String::new();
@@ -1068,4 +1080,1194 @@ fn blackbox_credit_usage_available_policy_and_shell_zsh_exec() {
         String::from_utf8(sb.run(&["shell", "status"], &[]).stdout).unwrap(),
         "disabled\n"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2B Black-box Launch, OTLP Capture, Endpoint Safety & Swap E2E Tests
+// ---------------------------------------------------------------------------
+
+const FAKE_CLAUDE_PY: &str = r#"#!/usr/bin/env python3
+import http.client
+import json
+import os
+import socket
+import sys
+import time
+import urllib.parse
+
+record_path = os.environ.get("FAKE_RECORD")
+state = {
+    "program": os.path.basename(sys.argv[0]),
+    "argv": sys.argv[1:],
+    "cwd": os.getcwd(),
+    "env": dict(os.environ),
+    "otlp_statuses": [],
+}
+
+if os.environ.get("FAKE_CONSOLE_SIGN_IN") == "1":
+    cfg = os.environ["CLAUDE_CONFIG_DIR"]
+    cred_path = os.path.join(cfg, ".credentials.json")
+    with open(cred_path, "w") as f:
+        json.dump({"apiKey": "sk-ant-api03-console_login_generated_key_999"}, f)
+    os.chmod(cred_path, 0o600)
+
+otlp_plan_raw = os.environ.get("FAKE_OTLP_PLAN")
+if otlp_plan_raw:
+    plan = json.loads(otlp_plan_raw)
+    endpoint = os.environ.get("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "")
+    parsed = urllib.parse.urlsplit(endpoint)
+    host = parsed.hostname
+    port = parsed.port
+    path = parsed.path
+
+    def make_payload(session_id, seq, cost_usd):
+        now_ts = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 1))
+        return json.dumps({
+            "resourceLogs": [{
+                "scopeLogs": [{
+                    "logRecords": [{
+                        "body": {"stringValue": "claude_code.api_request"},
+                        "attributes": [
+                            {"key": "event.name", "value": {"stringValue": "api_request"}},
+                            {"key": "session.id", "value": {"stringValue": session_id}},
+                            {"key": "event.sequence", "value": {"intValue": seq}},
+                            {"key": "event.timestamp", "value": {"stringValue": now_ts}},
+                            {"key": "cost_usd", "value": {"doubleValue": cost_usd}},
+                            {"key": "model", "value": {"stringValue": "claude-sonnet-5-5"}},
+                        ],
+                    }]
+                }]
+            }]
+        }).encode("utf-8")
+
+    # 1. Standard Content-Length POST
+    if "cl_cost" in plan:
+        body = make_payload(plan["session"], 1, plan["cl_cost"])
+        conn = http.client.HTTPConnection(host, port, timeout=10)
+        conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        resp.read()
+        state["otlp_statuses"].append(["cl", resp.status])
+        conn.close()
+
+    # 2. Chunked Transfer-Encoding POST
+    if "chunked_cost" in plan:
+        body = make_payload(plan["session"], 2, plan["chunked_cost"])
+        mid = len(body) // 2
+        p1, p2 = body[:mid], body[mid:]
+        raw = (
+            f"POST {path} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Transfer-Encoding: chunked\r\n"
+            f"Connection: close\r\n\r\n"
+            f"{len(p1):x}\r\n"
+        ).encode("ascii") + p1 + f"\r\n{len(p2):x}\r\n".encode("ascii") + p2 + b"\r\n0\r\n\r\n"
+        with socket.create_connection((host, port), timeout=10) as s:
+            s.sendall(raw)
+            resp_bytes = b""
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                resp_bytes += chunk
+        status_code = int(resp_bytes.split(b" ", 2)[1])
+        state["otlp_statuses"].append(["chunked", status_code])
+
+    # 3. Negative test: Origin header must be rejected (404) and NOT recorded
+    if plan.get("test_origin_reject"):
+        body = make_payload(plan["session"], 3, 99.0)
+        conn = http.client.HTTPConnection(host, port, timeout=10)
+        conn.request(
+            "POST",
+            path,
+            body=body,
+            headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        state["otlp_statuses"].append(["origin", resp.status])
+        conn.close()
+
+    # 4. Negative test: wrong path must be rejected (404) and NOT recorded
+    if plan.get("test_wrong_path"):
+        body = make_payload(plan["session"], 4, 88.0)
+        conn = http.client.HTTPConnection(host, port, timeout=10)
+        conn.request("POST", "/wrong/v1/logs", body=body, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        resp.read()
+        state["otlp_statuses"].append(["wrong_path", resp.status])
+        conn.close()
+
+    # 5. Optional .claude.json write for session-total shortfall reconciliation
+    if "reconcile_last_cost" in plan:
+        cfg = os.environ["CLAUDE_CONFIG_DIR"]
+        cj_path = os.path.join(cfg, ".claude.json")
+        current = {}
+        if os.path.exists(cj_path):
+            with open(cj_path) as f:
+                current = json.load(f)
+        current.setdefault("projects", {})[os.getcwd()] = {
+            "lastSessionId": plan["session"],
+            "lastCost": plan["reconcile_last_cost"],
+            "lastStartTime": int(time.time() * 1000),
+            "lastDuration": 500,
+        }
+        with open(cj_path, "w") as f:
+            json.dump(current, f)
+
+if record_path:
+    with open(record_path, "w") as f:
+        json.dump(state, f)
+
+sys.exit(int(os.environ.get("FAKE_EXIT_CODE", "0")))
+"#;
+
+fn install_fake_vendors(dir: &Path) -> PathBuf {
+    let bin = dir.join("fake-bin");
+    fs::create_dir_all(&bin).unwrap();
+    for name in ["claude", "codex"] {
+        let script = bin.join(name);
+        fs::write(&script, FAKE_CLAUDE_PY).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    bin
+}
+
+fn read_json_file(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).expect("read json record")).expect("parse json record")
+}
+
+fn profile_entry(sb: &CliSandbox, command: &str) -> Value {
+    let reg: Value =
+        serde_json::from_slice(&fs::read(sb.claudock_dir().join("profiles.json")).unwrap())
+            .unwrap();
+    reg["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["command"] == command)
+        .cloned()
+        .expect("profile entry")
+}
+
+#[test]
+fn blackbox_run_launch_bound_subscription_policy_and_codex() {
+    let sb = CliSandbox::new();
+    let work = sb.home.path().join("workspace");
+    fs::create_dir_all(&work).unwrap();
+    let fake_bin = install_fake_vendors(sb.home.path());
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin.display());
+    let record_file = sb.home.path().join("record.json");
+    let record_str = record_file.to_string_lossy().into_owned();
+
+    assert_eq!(
+        sb.run(&["profile", "add", "alpha"], &[]).status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        sb.run(&["profile", "add", "studio", "--codex"], &[])
+            .status
+            .code(),
+        Some(0)
+    );
+    let alpha = profile_entry(&sb, "claude-alpha");
+    let alpha_dir = alpha["configDirectory"].as_str().unwrap().to_owned();
+    let alpha_id = alpha["registryID"].as_str().unwrap().to_owned();
+    let alpha_svc = claudock_core::profile::service_name("claude-alpha", &alpha_dir);
+
+    // 1. Subscription launch clears conflicting env vars, sets CLAUDE_CONFIG_DIR, forwards literal argv.
+    let hostile_env = [
+        ("PATH", path_env.as_str()),
+        ("FAKE_RECORD", record_str.as_str()),
+        ("KEEP_UNRELATED", "preserved"),
+        ("ANTHROPIC_API_KEY", "sk-ant-api03-leaked"),
+        ("ANTHROPIC_AUTH_TOKEN", "leaked-bearer"),
+        ("CLAUDE_CODE_OAUTH_TOKEN", "leaked-oauth"),
+        ("CLAUDE_CONFIG_DIR", "/wrong/dir"),
+        ("CLAUDE_CODE_USE_BEDROCK", "1"),
+        ("CLAUDE_CODE_USE_GATEWAY", "1"),
+        ("ANTHROPIC_MODEL", "wrong-model"),
+        ("CLAUDE_CODE_SUBAGENT_MODEL", "wrong-sub"),
+        ("CLAUDECODE", "1"),
+        ("OPENAI_API_KEY", "sk-openai-leaked"),
+        ("CODEX_HOME", "/wrong/codex"),
+        ("GOOGLE_APPLICATION_CREDENTIALS", "/wrong/adc.json"),
+    ];
+    let r1 = sb.run_in_dir(
+        &work,
+        &[
+            "run",
+            "alpha",
+            "--",
+            "-p",
+            "a b",
+            "quote'word",
+            "$(touch NOPE)",
+            "; echo bad",
+        ],
+        &hostile_env,
+        None,
+    );
+    assert_eq!(
+        r1.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    let rec1 = read_json_file(&record_file);
+    assert_eq!(rec1["program"], "claude");
+    assert_eq!(
+        rec1["argv"],
+        json!(["-p", "a b", "quote'word", "$(touch NOPE)", "; echo bad"])
+    );
+    assert_eq!(rec1["env"]["CLAUDE_CONFIG_DIR"], alpha_dir);
+    assert_eq!(rec1["env"]["KEEP_UNRELATED"], "preserved");
+    for cleared in [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_GATEWAY",
+        "ANTHROPIC_MODEL",
+        "CLAUDE_CODE_SUBAGENT_MODEL",
+        "CLAUDECODE",
+        "OPENAI_API_KEY",
+        "CODEX_HOME",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+    ] {
+        assert!(
+            rec1["env"].get(cleared).is_none(),
+            "env var {cleared} should be cleared"
+        );
+    }
+
+    // 2. Default `claude` profile leaves CLAUDE_CONFIG_DIR unset.
+    let _ = fs::remove_file(&record_file);
+    let r_def = sb.run_in_dir(
+        &work,
+        &["run", "default", "--", "-p", "hi"],
+        &hostile_env,
+        None,
+    );
+    assert_eq!(r_def.status.code(), Some(0));
+    let rec_def = read_json_file(&record_file);
+    assert!(rec_def["env"].get("CLAUDE_CONFIG_DIR").is_none());
+
+    // 3. `require-token` policy enforcement: missing, valid pasted, expired pasted, expired browser, account mismatch!
+    assert_eq!(sb.run(&["require-token", "on"], &[]).status.code(), Some(0));
+    let _ = fs::remove_file(&record_file);
+    let r_missing = sb.run_in_dir(&work, &["run", "alpha"], &hostile_env, None);
+    assert_eq!(r_missing.status.code(), Some(1));
+    assert!(!record_file.exists());
+    assert!(String::from_utf8_lossy(&r_missing.stderr).contains("requires one"));
+
+    // `setup-token` & `profile login` & `launch-bound ... login` bypass require-token!
+    let r_setup = sb.run_in_dir(
+        &work,
+        &["profile", "setup-token", "alpha"],
+        &hostile_env,
+        None,
+    );
+    assert_eq!(r_setup.status.code(), Some(0));
+    assert_eq!(read_json_file(&record_file)["argv"], json!(["setup-token"]));
+
+    let _ = fs::remove_file(&record_file);
+    let r_run_setup = sb.run_in_dir(
+        &work,
+        &["run", "alpha", "--", "setup-token"],
+        &hostile_env,
+        None,
+    );
+    assert_eq!(r_run_setup.status.code(), Some(0));
+    assert_eq!(read_json_file(&record_file)["argv"], json!(["setup-token"]));
+
+    let _ = fs::remove_file(&record_file);
+    let r_login = sb.run_in_dir(&work, &["profile", "login", "alpha"], &hostile_env, None);
+    assert_eq!(r_login.status.code(), Some(0));
+    assert_eq!(
+        read_json_file(&record_file)["argv"],
+        json!(["auth", "login", "--claudeai"])
+    );
+
+    let _ = fs::remove_file(&record_file);
+    let r_bound_login = sb.run_in_dir(
+        &work,
+        &["launch-bound", &alpha_id, &alpha_svc, "login", "--"],
+        &hostile_env,
+        None,
+    );
+    assert_eq!(r_bound_login.status.code(), Some(0));
+    assert_eq!(
+        read_json_file(&record_file)["argv"],
+        json!(["auth", "login", "--claudeai"])
+    );
+
+    // Mismatched service name in `launch-bound` exits 2 and starts nothing.
+    let _ = fs::remove_file(&record_file);
+    let r_bound_bad = sb.run_in_dir(
+        &work,
+        &[
+            "launch-bound",
+            &alpha_id,
+            "Claude Code-credentials-00000000",
+            "run",
+            "--",
+        ],
+        &hostile_env,
+        None,
+    );
+    assert_eq!(r_bound_bad.status.code(), Some(2));
+    assert!(!record_file.exists());
+
+    // Valid pasted token works with require-token ON and injects CLAUDE_CODE_OAUTH_TOKEN.
+    let valid_tok = "sk-ant-oat01-e2e_valid_inference_token_123";
+    let set_tok = sb.run_with_stdin(
+        &["profile", "set-token", "alpha", "--expires", "2099-01-01"],
+        &[],
+        Some(valid_tok.as_bytes()),
+    );
+    assert_eq!(set_tok.status.code(), Some(0));
+    let _ = fs::remove_file(&record_file);
+    let r_bound_run = sb.run_in_dir(
+        &work,
+        &[
+            "launch-bound",
+            &alpha_id,
+            &alpha_svc,
+            "run",
+            "--",
+            "-p",
+            "bound",
+        ],
+        &hostile_env,
+        None,
+    );
+    assert_eq!(r_bound_run.status.code(), Some(0));
+    let rec_tok = read_json_file(&record_file);
+    assert_eq!(rec_tok["env"]["CLAUDE_CODE_OAUTH_TOKEN"], valid_tok);
+    assert_eq!(rec_tok["argv"], json!(["-p", "bound"]));
+
+    // Expired pasted token is refused BOTH when require-token is ON and when OFF!
+    assert_eq!(
+        sb.run_with_stdin(
+            &["profile", "set-token", "alpha", "--expires", "2020-01-01"],
+            &[],
+            Some(valid_tok.as_bytes()),
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let _ = fs::remove_file(&record_file);
+    let r_exp_on = sb.run_in_dir(&work, &["run", "alpha"], &hostile_env, None);
+    assert_eq!(r_exp_on.status.code(), Some(1));
+    assert!(!record_file.exists());
+    assert!(String::from_utf8_lossy(&r_exp_on.stderr).contains("requires one"));
+
+    assert_eq!(
+        sb.run(&["require-token", "off"], &[]).status.code(),
+        Some(0)
+    );
+    let r_exp_off = sb.run_in_dir(&work, &["run", "alpha"], &hostile_env, None);
+    assert_eq!(r_exp_off.status.code(), Some(1));
+    assert!(!record_file.exists());
+    assert!(String::from_utf8_lossy(&r_exp_off.stderr).contains("has expired"));
+
+    // Expired browser token: falls back when require-token OFF, refused when ON.
+    let acct_a = "11111111-1111-4111-8111-111111111111";
+    let org_a = "22222222-2222-4222-8222-222222222222";
+    let acct_b = "33333333-3333-4333-8333-333333333333";
+    fs::write(
+        Path::new(&alpha_dir).join(".claude.json"),
+        json!({"oauthAccount": {"accountUuid": acct_a, "organizationUuid": org_a}}).to_string(),
+    )
+    .unwrap();
+    let inf_svc = claudock_core::profile::namespaced_service(
+        "Claudock-inference-",
+        "claude-alpha",
+        &alpha_dir,
+    );
+    let expired_browser_payload = json!({
+        "version": 2,
+        "accessToken": "browser-tok-expired",
+        "expiresAt": 1_500_000_000.0,
+        "provenance": "browser",
+        "identity": {"accountUUID": acct_a, "organizationUUID": org_a},
+    })
+    .to_string();
+    fs::write(
+        &sb.cred_store_path,
+        serde_json::to_vec_pretty(
+            &json!({"version": 1, "items": {&inf_svc: expired_browser_payload}}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&sb.cred_store_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let _ = fs::remove_file(&record_file);
+    let r_br_off = sb.run_in_dir(&work, &["run", "alpha"], &hostile_env, None);
+    assert_eq!(r_br_off.status.code(), Some(0));
+    assert!(
+        read_json_file(&record_file)["env"]
+            .get("CLAUDE_CODE_OAUTH_TOKEN")
+            .is_none(),
+        "expired browser token falls back to profile login when require-token is off"
+    );
+
+    assert_eq!(sb.run(&["require-token", "on"], &[]).status.code(), Some(0));
+    let _ = fs::remove_file(&record_file);
+    let r_br_on = sb.run_in_dir(&work, &["run", "alpha"], &hostile_env, None);
+    assert_eq!(r_br_on.status.code(), Some(1));
+    assert!(!record_file.exists());
+
+    // Account mismatch: token bound to acct_b while .claude.json has acct_a.
+    let mismatch_payload = json!({
+        "version": 2,
+        "accessToken": "browser-tok-other",
+        "expiresAt": 4_100_000_000.0,
+        "provenance": "browser",
+        "identity": {"accountUUID": acct_b, "organizationUUID": org_a},
+    })
+    .to_string();
+    fs::write(
+        &sb.cred_store_path,
+        serde_json::to_vec_pretty(&json!({"version": 1, "items": {&inf_svc: mismatch_payload}}))
+            .unwrap(),
+    )
+    .unwrap();
+    let r_mm_on = sb.run_in_dir(&work, &["run", "alpha"], &hostile_env, None);
+    assert_eq!(r_mm_on.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&r_mm_on.stderr).contains("requires one"));
+
+    assert_eq!(
+        sb.run(&["require-token", "off"], &[]).status.code(),
+        Some(0)
+    );
+    let r_mm_off = sb.run_in_dir(&work, &["run", "alpha"], &hostile_env, None);
+    assert_eq!(r_mm_off.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&r_mm_off.stderr).contains("belongs to a different account"));
+
+    // 4. Codex launch sets CODEX_HOME and forwards literal args to fake `codex`.
+    let codex_reg: Value =
+        serde_json::from_slice(&fs::read(sb.claudock_dir().join("codex-profiles.json")).unwrap())
+            .unwrap();
+    let studio_dir = codex_reg["profiles"][0]["configDirectory"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _ = fs::remove_file(&record_file);
+    let r_codex = sb.run_in_dir(
+        &work,
+        &["run", "studio", "--", "--flag", "hello world"],
+        &hostile_env,
+        None,
+    );
+    assert_eq!(r_codex.status.code(), Some(0));
+    let rec_codex = read_json_file(&record_file);
+    assert_eq!(rec_codex["program"], "codex");
+    assert_eq!(rec_codex["argv"], json!(["--flag", "hello world"]));
+    assert_eq!(rec_codex["env"]["CODEX_HOME"], studio_dir);
+    assert!(rec_codex["env"].get("CLAUDE_CONFIG_DIR").is_none());
+    assert!(rec_codex["env"].get("OPENAI_API_KEY").is_none());
+}
+
+#[test]
+fn blackbox_run_console_vertex_otlp_capture_and_console_switch() {
+    let sb = CliSandbox::new();
+    let work = sb.home.path().join("workspace");
+    fs::create_dir_all(&work).unwrap();
+    let fake_bin = install_fake_vendors(sb.home.path());
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin.display());
+    let record_file = sb.home.path().join("record.json");
+    let record_str = record_file.to_string_lossy().into_owned();
+    let adc_file = sb.home.path().join("gcp-adc.json");
+    fs::write(&adc_file, r#"{"type":"authorized_user"}"#).unwrap();
+
+    // Add API-key (`billing`), Console-login (`sandbox`), and Vertex (`cloud`).
+    let api_key = "sk-ant-api03-e2e_billing_secret_key_777";
+    assert_eq!(
+        sb.run_with_stdin(
+            &["profile", "add", "billing", "--api-key"],
+            &[],
+            Some(api_key.as_bytes()),
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        sb.run(&["profile", "add", "sandbox", "--console"], &[])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        sb.run(
+            &[
+                "profile",
+                "add",
+                "cloud",
+                "--vertex",
+                "--project",
+                "example-project",
+                "--region",
+                "us-east5",
+                "--adc",
+                adc_file.to_str().unwrap(),
+            ],
+            &[],
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+
+    // Disable default subscription profile so `usage` checks only our credit profiles cleanly.
+    let profiles_path = sb.claudock_dir().join("profiles.json");
+    let mut reg: Value = serde_json::from_slice(&fs::read(&profiles_path).unwrap()).unwrap();
+    for p in reg["profiles"].as_array_mut().unwrap() {
+        if p["command"] == "claude" {
+            p["configDirectory"] = json!("");
+            p["discoveryNote"] = json!("Needs import");
+        }
+    }
+    fs::write(&profiles_path, serde_json::to_vec_pretty(&reg).unwrap()).unwrap();
+
+    // Set balances: billing $200, sandbox $100, cloud $50.
+    assert_eq!(
+        sb.run(&["profile", "set-credit", "billing", "200"], &[])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        sb.run(&["profile", "set-credit", "sandbox", "100"], &[])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        sb.run(&["profile", "set-credit", "cloud", "50"], &[])
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // 1. API-key launch: real OTLP Content-Length ($1.25) + chunked ($0.50) + Origin 404 + wrong-path 404.
+    let billing_plan = json!({
+        "session": Uuid::new_v4().to_string(),
+        "cl_cost": 1.25,
+        "chunked_cost": 0.50,
+        "test_origin_reject": true,
+        "test_wrong_path": true,
+    })
+    .to_string();
+    let r_bill = sb.run_in_dir(
+        &work,
+        &["run", "billing", "--", "-p", "cost-test"],
+        &[
+            ("PATH", path_env.as_str()),
+            ("FAKE_RECORD", record_str.as_str()),
+            ("FAKE_OTLP_PLAN", billing_plan.as_str()),
+        ],
+        None,
+    );
+    assert_eq!(
+        r_bill.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&r_bill.stderr)
+    );
+    let rec_bill = read_json_file(&record_file);
+    assert_eq!(rec_bill["env"]["ANTHROPIC_API_KEY"], api_key);
+    assert_eq!(rec_bill["env"]["CLAUDE_CODE_ENABLE_TELEMETRY"], "1");
+    assert_eq!(rec_bill["env"]["OTEL_LOGS_EXPORTER"], "otlp");
+    assert_eq!(
+        rec_bill["otlp_statuses"],
+        json!([
+            ["cl", 200],
+            ["chunked", 200],
+            ["origin", 404],
+            ["wrong_path", 404]
+        ])
+    );
+
+    // Child exit code propagation works (exit 42).
+    let r_exit42 = sb.run_in_dir(
+        &work,
+        &["run", "billing"],
+        &[("PATH", path_env.as_str()), ("FAKE_EXIT_CODE", "42")],
+        None,
+    );
+    assert_eq!(r_exit42.status.code(), Some(42));
+
+    // 2. Console-login profile: refused before sign-in; succeeds after sign-in + records $2.50 OTLP spend!
+    let r_unauth = sb.run_in_dir(
+        &work,
+        &["run", "sandbox"],
+        &[("PATH", path_env.as_str())],
+        None,
+    );
+    assert_eq!(r_unauth.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&r_unauth.stderr).contains("not signed in"));
+
+    let sandbox_dir = profile_entry(&sb, "claude-sandbox")["configDirectory"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sandbox_cred = Path::new(&sandbox_dir).join(".credentials.json");
+    fs::write(
+        &sandbox_cred,
+        r#"{"apiKey":"sk-ant-api03-console_signed_in_123"}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&sandbox_cred, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let sandbox_plan = json!({
+        "session": Uuid::new_v4().to_string(),
+        "cl_cost": 2.50,
+        "reconcile_last_cost": 3.00,
+    })
+    .to_string();
+    let r_sandbox = sb.run_in_dir(
+        &work,
+        &["run", "sandbox"],
+        &[
+            ("PATH", path_env.as_str()),
+            ("FAKE_RECORD", record_str.as_str()),
+            ("FAKE_OTLP_PLAN", sandbox_plan.as_str()),
+        ],
+        None,
+    );
+    assert_eq!(r_sandbox.status.code(), Some(0));
+    assert!(
+        read_json_file(&record_file)["env"]
+            .get("ANTHROPIC_API_KEY")
+            .is_none(),
+        "consoleLogin lets Claude Code read its own Console key"
+    );
+
+    // 3. Vertex profile: sets Vertex env + ADC + captures $3.00 OTLP spend!
+    let cloud_plan = json!({
+        "session": Uuid::new_v4().to_string(),
+        "cl_cost": 3.00,
+    })
+    .to_string();
+    let r_cloud = sb.run_in_dir(
+        &work,
+        &["run", "cloud"],
+        &[
+            ("PATH", path_env.as_str()),
+            ("FAKE_RECORD", record_str.as_str()),
+            ("FAKE_OTLP_PLAN", cloud_plan.as_str()),
+        ],
+        None,
+    );
+    assert_eq!(r_cloud.status.code(), Some(0));
+    let rec_cloud = read_json_file(&record_file);
+    assert_eq!(rec_cloud["env"]["CLAUDE_CODE_USE_VERTEX"], "1");
+    assert_eq!(
+        rec_cloud["env"]["ANTHROPIC_VERTEX_PROJECT_ID"],
+        "example-project"
+    );
+    assert_eq!(rec_cloud["env"]["CLOUD_ML_REGION"], "us-east5");
+    assert_eq!(
+        rec_cloud["env"]["GOOGLE_APPLICATION_CREDENTIALS"],
+        adc_file.to_str().unwrap()
+    );
+
+    // Verify `api-credit.json` and `claudock usage` reflect exact balances!
+    let ledger: Value =
+        serde_json::from_slice(&fs::read(sb.claudock_dir().join("api-credit.json")).unwrap())
+            .unwrap();
+    let billing_id = profile_entry(&sb, "claude-billing")["registryID"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        ledger["profiles"][&billing_id]["requests"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "only the two valid OTLP POSTs (not Origin or wrong-path) must be recorded"
+    );
+
+    let usage = sb.run(&["usage"], &[]);
+    assert_eq!(usage.status.code(), Some(0));
+    let u_out = String::from_utf8(usage.stdout).unwrap();
+    assert!(
+        u_out.contains("billing\tConsole API\tCredit · $198.25 of $200.00 left\t0.88\t-\n"),
+        "usage={u_out}"
+    );
+    assert!(
+        u_out.contains("sandbox\tConsole API\tCredit · $97.00 of $100.00 left\t3.00\t-\n"),
+        "usage={u_out}"
+    );
+    assert!(
+        u_out.contains("cloud\tVertex AI\tCredit · $47.00 of $50.00 left\t6.00\t-\n"),
+        "usage={u_out}"
+    );
+
+    // 4. `profile login billing --console`: keeps apiKey on non-zero exit & missing sign-in, switches on 0 + sign-in!
+    let sw_fail = sb.run_in_dir(
+        &work,
+        &["profile", "login", "billing", "--console"],
+        &[("PATH", path_env.as_str()), ("FAKE_EXIT_CODE", "1")],
+        None,
+    );
+    assert_eq!(sw_fail.status.code(), Some(1));
+    assert_eq!(profile_entry(&sb, "claude-billing")["authKind"], "apiKey");
+
+    let sw_nosignin = sb.run_in_dir(
+        &work,
+        &["profile", "login", "billing", "--console"],
+        &[("PATH", path_env.as_str()), ("FAKE_EXIT_CODE", "0")],
+        None,
+    );
+    assert_eq!(sw_nosignin.status.code(), Some(1));
+    assert_eq!(profile_entry(&sb, "claude-billing")["authKind"], "apiKey");
+
+    let sw_ok = sb.run_in_dir(
+        &work,
+        &["profile", "login", "billing", "--console"],
+        &[("PATH", path_env.as_str()), ("FAKE_CONSOLE_SIGN_IN", "1")],
+        None,
+    );
+    assert_eq!(
+        sw_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&sw_ok.stderr)
+    );
+    let sw_out = String::from_utf8(sw_ok.stdout).unwrap();
+    assert!(sw_out.contains("now uses its Anthropic Console account sign-in"));
+    assert!(sw_out.contains("security delete-generic-password -s Claudock-apikey-"));
+    assert_eq!(
+        profile_entry(&sb, "claude-billing")["authKind"],
+        "consoleLogin"
+    );
+}
+
+#[test]
+fn blackbox_run_endpoint_safety_and_cross_provider_resume() {
+    let sb = CliSandbox::new();
+    let work = sb.home.path().join("workspace");
+    fs::create_dir_all(&work).unwrap();
+    let fake_bin = install_fake_vendors(sb.home.path());
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin.display());
+    let record_file = sb.home.path().join("record.json");
+    let record_str = record_file.to_string_lossy().into_owned();
+
+    let ep_key = "ep-live-secret-token-456";
+    let add_ep = sb.run_with_stdin(
+        &[
+            "profile",
+            "add",
+            "sandbox",
+            "--endpoint",
+            "https://api.example.test/anthropic",
+            "--model",
+            "custom-flash",
+            "--behaves-as",
+            "claude-sonnet-4-6",
+        ],
+        &[],
+        Some(ep_key.as_bytes()),
+    );
+    assert_eq!(add_ep.status.code(), Some(0));
+
+    // 1. Valid endpoint launch injects `--settings <JSON>` (no key!) with `behavesAs`, sets env, removes OTEL_*.
+    let env_vars = [
+        ("PATH", path_env.as_str()),
+        ("FAKE_RECORD", record_str.as_str()),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://otel.invalid"),
+        ("CLAUDE_CODE_ENABLE_TELEMETRY", "1"),
+    ];
+    let r_ok = sb.run_in_dir(
+        &work,
+        &["run", "sandbox", "--", "-p", "hello world"],
+        &env_vars,
+        None,
+    );
+    assert_eq!(
+        r_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&r_ok.stderr)
+    );
+    let rec = read_json_file(&record_file);
+    let argv = rec["argv"].as_array().unwrap();
+    assert_eq!(argv[0], "--settings");
+    assert_eq!(&argv[2..], &[json!("-p"), json!("hello world")]);
+    let settings_raw = argv[1].as_str().unwrap();
+    assert!(
+        !settings_raw.contains(ep_key),
+        "API key must NEVER appear in --settings argv!"
+    );
+    let settings: Value = serde_json::from_str(settings_raw).unwrap();
+    assert_eq!(settings["availableModels"], json!(["custom-flash"]));
+    assert_eq!(settings["apiKeyHelper"], json!(""));
+    assert_eq!(
+        settings["env"]["CLAUDE_CODE_DISABLE_ADVISOR_TOOL"],
+        json!("1")
+    );
+    assert_eq!(
+        settings["env"]["CLAUDE_CODE_DISABLE_1M_CONTEXT"],
+        json!("1")
+    );
+    assert_eq!(
+        settings["modelPicker"]["options"][0]["behavesAs"],
+        json!("claude-sonnet-4-6")
+    );
+    assert_eq!(rec["env"]["ANTHROPIC_AUTH_TOKEN"], ep_key);
+    assert_eq!(
+        rec["env"]["ANTHROPIC_BASE_URL"],
+        "https://api.example.test/anthropic"
+    );
+    assert_eq!(rec["env"]["ANTHROPIC_MODEL"], "custom-flash");
+    assert_eq!(rec["env"]["CLAUDE_CODE_SUBAGENT_MODEL"], "custom-flash");
+    assert!(rec["env"].get("OTEL_EXPORTER_OTLP_ENDPOINT").is_none());
+    assert!(rec["env"].get("CLAUDE_CODE_ENABLE_TELEMETRY").is_none());
+
+    // 2. Model override arguments refused with exit 2 without starting fake claude.
+    for bad_args in [
+        &["run", "sandbox", "--", "--model", "other-model"][..],
+        &["run", "sandbox", "--", "--model=other-model"][..],
+        &[
+            "run",
+            "sandbox",
+            "--",
+            "--fallback-model",
+            "custom-flash,other",
+        ][..],
+        &["run", "sandbox", "--", "--advisor", "claude-opus-5-5"][..],
+        &["run", "sandbox", "--", "--", "--model", "other"][..],
+    ] {
+        let _ = fs::remove_file(&record_file);
+        let out = sb.run_in_dir(&work, bad_args, &env_vars, None);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {bad_args:?}"
+        );
+        assert!(
+            !record_file.exists(),
+            "fake claude must not start for {bad_args:?}"
+        );
+    }
+
+    // 3. Cross-provider resume refused with exit 2 unless `--allow-cross-provider-resume` before `--`.
+    let ep_dir = profile_entry(&sb, "claude-sandbox")["configDirectory"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let canonical_work = fs::canonicalize(&work).unwrap();
+    let slug =
+        claudock_core::EndpointSession::project_folder_name(canonical_work.to_str().unwrap());
+    let proj_dir = Path::new(&ep_dir).join("projects").join(&slug);
+    fs::create_dir_all(&proj_dir).unwrap();
+    let session_id = Uuid::new_v4().to_string();
+    fs::write(
+        proj_dir.join(format!("{session_id}.jsonl")),
+        format!(
+            "{{\"parentUuid\":null,\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"{session_id}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n\
+             {{\"parentUuid\":\"u1\",\"type\":\"assistant\",\"uuid\":\"a1\",\"sessionId\":\"{session_id}\",\"message\":{{\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[]}}}}\n"
+        ),
+    )
+    .unwrap();
+
+    let _ = fs::remove_file(&record_file);
+    let r_refused = sb.run_in_dir(
+        &work,
+        &["run", "sandbox", "--", "--resume", &session_id],
+        &env_vars,
+        None,
+    );
+    assert_eq!(r_refused.status.code(), Some(2));
+    assert!(!record_file.exists());
+    assert!(String::from_utf8_lossy(&r_refused.stderr).contains("--allow-cross-provider-resume"));
+
+    let r_allowed = sb.run_in_dir(
+        &work,
+        &[
+            "run",
+            "sandbox",
+            "--allow-cross-provider-resume",
+            "--",
+            "--resume",
+            &session_id,
+        ],
+        &env_vars,
+        None,
+    );
+    assert_eq!(r_allowed.status.code(), Some(0));
+    assert!(record_file.exists());
+}
+
+#[cfg(feature = "test-endpoints")]
+#[test]
+fn blackbox_profile_swap_e2e() {
+    let sb = CliSandbox::new();
+    let work = sb.home.path().join("workspace");
+    fs::create_dir_all(&work).unwrap();
+    let fake_bin = install_fake_vendors(sb.home.path());
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin.display());
+    let record_file = sb.home.path().join("swap-record.json");
+    let record_str = record_file.to_string_lossy().into_owned();
+
+    // Add shared-history profiles: alpha, beta, gamma, studio.
+    for name in ["alpha", "beta", "gamma", "studio"] {
+        assert_eq!(
+            sb.run(&["profile", "add", name], &[]).status.code(),
+            Some(0)
+        );
+    }
+    // Add an isolated-history profile (`isolated`) with its own non-shared directory.
+    let isolated_dir = make_account_dir(sb.home.path(), "isolated-dir");
+    assert_eq!(
+        sb.run(
+            &["profile", "add", "isolated", "--directory", &isolated_dir],
+            &[],
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+
+    // Disable default `claude` discovery entry so swap considers only our 5 named profiles.
+    let profiles_path = sb.claudock_dir().join("profiles.json");
+    let mut reg: Value = serde_json::from_slice(&fs::read(&profiles_path).unwrap()).unwrap();
+    for p in reg["profiles"].as_array_mut().unwrap() {
+        if p["command"] == "claude" {
+            p["configDirectory"] = json!("");
+            p["discoveryNote"] = json!("Needs import");
+        }
+    }
+    fs::write(&profiles_path, serde_json::to_vec_pretty(&reg).unwrap()).unwrap();
+
+    // Write a session transcript in alpha's project folder (shared with beta/gamma/studio, NOT isolated).
+    let alpha_dir = profile_entry(&sb, "claude-alpha")["configDirectory"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let gamma_dir = profile_entry(&sb, "claude-gamma")["configDirectory"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let canonical_work = fs::canonicalize(&work).unwrap();
+    let slug =
+        claudock_core::EndpointSession::project_folder_name(canonical_work.to_str().unwrap());
+    let proj_dir = Path::new(&alpha_dir).join("projects").join(&slug);
+    fs::create_dir_all(&proj_dir).unwrap();
+    let session_id = Uuid::new_v4().to_string();
+    fs::write(
+        proj_dir.join(format!("{session_id}.jsonl")),
+        format!(
+            "{{\"parentUuid\":null,\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"{session_id}\",\"cwd\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"continue me\"}}}}\n",
+            canonical_work.display()
+        ),
+    )
+    .unwrap();
+
+    // Populate OAuth credentials in file store and start mock localhost usage server.
+    let future_ms = 4_100_000_000_000i64;
+    let mut cred_items = serde_json::Map::new();
+    let mut token_map = std::collections::HashMap::new();
+    for name in ["alpha", "beta", "gamma", "studio", "isolated"] {
+        let cmd = format!("claude-{name}");
+        let dir = profile_entry(&sb, &cmd)["configDirectory"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let svc = claudock_core::profile::service_name(&cmd, &dir);
+        let tok = format!("swap-token-{name}");
+        token_map.insert(tok.clone(), name.to_owned());
+        cred_items.insert(
+            svc,
+            Value::String(
+                json!({
+                    "claudeAiOauth": {
+                        "accessToken": tok,
+                        "expiresAt": future_ms,
+                        "subscriptionType": "max",
+                        "rateLimitTier": "default_claude_max_20x"
+                    }
+                })
+                .to_string(),
+            ),
+        );
+    }
+    sb.write_credentials_store(&Value::Object(cred_items));
+
+    // Minimal localhost mock usage server answering per-profile percentages.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let endpoint = format!("http://127.0.0.1:{port}/api/oauth/usage");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_c = std::sync::Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader, Write};
+        while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).ok();
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                        .ok();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut auth = String::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("authorization")
+                        {
+                            auth = v.trim().to_owned();
+                        }
+                    }
+                    let bearer = auth.strip_prefix("Bearer ").unwrap_or("");
+                    let pct = match token_map.get(bearer).map(String::as_str) {
+                        Some("isolated") => 5.0,
+                        Some("studio") => 10.0,
+                        Some("beta") => 25.0,
+                        Some("gamma") => 25.0,
+                        _ => 95.0,
+                    };
+                    let body = serde_json::to_vec(&json!({
+                        "five_hour": {"utilization": pct, "resets_at": "2031-03-04T05:06:07Z"},
+                        "seven_day": {"utilization": 10.0, "resets_at": "2031-03-09T00:00:00Z"}
+                    }))
+                    .unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(&body);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let env_swap = [
+        ("PATH", path_env.as_str()),
+        ("FAKE_RECORD", record_str.as_str()),
+        ("CLAUDOCK_TEST_USAGE_ENDPOINT", endpoint.as_str()),
+    ];
+
+    // 1. `--dry-run`: excludes studio (10%), skips isolated (5%, no shared history), breaks beta/gamma 25% tie via `--prefer gamma`!
+    let dry = sb.run_in_dir(
+        &work,
+        &[
+            "profile",
+            "swap",
+            "--from",
+            "alpha",
+            "--continue",
+            "--cwd",
+            work.to_str().unwrap(),
+            "--exclude",
+            "studio",
+            "--prefer",
+            "gamma",
+            "--max-used",
+            "85",
+            "--dry-run",
+            "--",
+            "--verbose",
+        ],
+        &env_swap,
+        None,
+    );
+    assert_eq!(
+        dry.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert!(!record_file.exists(), "dry-run must not launch claude");
+    let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    let dry_argv = dry_json["argv"].as_array().unwrap();
+    assert_eq!(dry_argv[1], "run");
+    assert_eq!(dry_argv[2], "gamma");
+    assert_eq!(dry_argv[3], "--");
+    assert_eq!(dry_argv[4], "-p");
+    assert_eq!(dry_argv[5], "--resume");
+    assert_eq!(dry_argv[6], session_id);
+    assert_eq!(dry_argv[8], "--verbose");
+
+    // 2. `--max-used 20` excludes beta/gamma (25%), studio is excluded, isolated lacks transcript -> exit 3!
+    let no_room = sb.run_in_dir(
+        &work,
+        &[
+            "profile",
+            "swap",
+            "--from",
+            "alpha",
+            "--continue",
+            "--cwd",
+            work.to_str().unwrap(),
+            "--exclude",
+            "studio",
+            "--max-used",
+            "20",
+        ],
+        &env_swap,
+        None,
+    );
+    assert_eq!(no_room.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&no_room.stderr)
+            .contains("profiles with room do not share this session's current transcript")
+    );
+
+    // 3. Actual handoff executes fake claude under `gamma`'s CLAUDE_CONFIG_DIR with `--resume <id>`!
+    let live = sb.run_in_dir(
+        &work,
+        &[
+            "profile",
+            "swap",
+            "--from",
+            "alpha",
+            "--continue",
+            "--cwd",
+            work.to_str().unwrap(),
+            "--exclude",
+            "studio",
+            "--prefer",
+            "gamma",
+            "--prompt",
+            "Keep going",
+            "--",
+            "--verbose",
+        ],
+        &env_swap,
+        None,
+    );
+    assert_eq!(
+        live.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&live.stderr)
+    );
+    let rec = read_json_file(&record_file);
+    assert_eq!(rec["program"], "claude");
+    assert_eq!(rec["env"]["CLAUDE_CONFIG_DIR"], gamma_dir);
+    assert_eq!(
+        rec["argv"],
+        json!(["-p", "--resume", session_id, "Keep going", "--verbose"])
+    );
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = server.join();
 }

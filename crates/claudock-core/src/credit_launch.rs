@@ -360,6 +360,7 @@ impl Drop for APICreditReceiver {
     }
 }
 
+#[allow(clippy::needless_bool)]
 fn prepare_socket(fd: RawFd) -> bool {
     if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
         return false;

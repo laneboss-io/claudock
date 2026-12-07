@@ -45,6 +45,7 @@ struct DirStamp {
     mtime_nsec: i64,
 }
 
+#[allow(clippy::unnecessary_cast)]
 impl DirStamp {
     fn from_stat(st: &libc::stat) -> Self {
         Self {

@@ -1,6 +1,8 @@
 use crate::credentials::CREDENTIAL_SIZE_LIMIT;
 use crate::oauth::valid_token;
-use crate::profile::{Profile, ProfileAuthKind, ProfileStore, hex_lower, valid_path};
+#[cfg(any(target_os = "macos", test))]
+use crate::profile::hex_lower;
+use crate::profile::{Profile, ProfileAuthKind, ProfileStore, valid_path};
 use crate::shell_quote;
 use chrono::{DateTime, Utc};
 use fs2::FileExt;
@@ -14,6 +16,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -1588,7 +1591,9 @@ impl MintTokenStore {
                 }
                 let decoded: Vec<u8> = hex
                     .as_bytes()
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|p| (hex_nibble(p[0]) << 4) | hex_nibble(p[1]))
                     .collect();
                 serde_json::from_slice(&decoded).map_err(|_| MintTokenError::InvalidResponse)?
@@ -1798,6 +1803,7 @@ enum SecretBackend {
     File(PathBuf),
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn uses_file_credential_store() -> bool {
     env::var("CLAUDOCK_CREDENTIAL_STORE")
         .map(|v| v.starts_with("file:"))

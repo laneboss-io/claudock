@@ -1,5 +1,7 @@
 use crate::profile::{Profile, ProfileAuthKind};
-use crate::secrets::{MintTokenError, MintTokenStore, uses_file_credential_store};
+#[cfg(target_os = "macos")]
+use crate::secrets::uses_file_credential_store;
+use crate::secrets::{MintTokenError, MintTokenStore};
 use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use std::collections::HashSet;

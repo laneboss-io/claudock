@@ -1,15 +1,18 @@
 use crate::MonitorError;
-use crate::profile::{
-    Profile, ProfileStore, hex_lower, namespaced_service, service_name, valid_path,
-};
+#[cfg(any(target_os = "macos", test))]
+use crate::profile::hex_lower;
+use crate::profile::{Profile, ProfileStore, namespaced_service, service_name, valid_path};
 use chrono::{DateTime, Utc};
 use fs2::FileExt;
+#[cfg(target_os = "macos")]
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::env;
-use std::ffi::{CStr, CString};
+#[cfg(target_os = "macos")]
+use std::ffi::CStr;
+use std::ffi::CString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -17,9 +20,13 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
+#[cfg(target_os = "macos")]
 use std::sync::OnceLock;
+#[cfg(target_os = "macos")]
 use std::thread;
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -475,7 +482,9 @@ impl CredentialStore {
         }
         let decoded: Vec<u8> = hex
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| (hex_nibble(pair[0]) << 4) | hex_nibble(pair[1]))
             .collect();
         let _ = Credentials::parse(&decoded)?;
@@ -1040,6 +1049,7 @@ fn update_existing_plaintext_file(
     })
 }
 
+#[allow(clippy::unnecessary_cast)]
 fn stat_device(info: &libc::stat) -> u64 {
     info.st_dev as u64
 }

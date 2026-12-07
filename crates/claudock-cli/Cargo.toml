@@ -1,0 +1,22 @@
+[package]
+name = "claudock-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "claudock"
+path = "src/main.rs"
+
+[features]
+default = []
+test-endpoints = ["claudock-core/test-endpoints"]
+
+[dependencies]
+chrono.workspace = true
+claudock-core = { path = "../claudock-core" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3.20.0"
+uuid.workspace = true

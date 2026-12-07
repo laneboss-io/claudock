@@ -1,5 +1,6 @@
 .build/
 .swiftpm/
+/target/
 dist/
 artifacts/
 *.app/

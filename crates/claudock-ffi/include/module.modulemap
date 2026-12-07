@@ -1,0 +1,4 @@
+module ClaudockCoreFFI {
+    header "claudock_ffi.h"
+    export *
+}

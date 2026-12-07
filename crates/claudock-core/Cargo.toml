@@ -1,0 +1,24 @@
+[package]
+name = "claudock-core"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+test-endpoints = []
+
+[dependencies]
+chrono.workspace = true
+fs2.workspace = true
+libc.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+unicode-normalization.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3.20.0"
+

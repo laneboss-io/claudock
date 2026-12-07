@@ -1,0 +1,3 @@
+[env]
+# Match SwiftPM's `.macOS(.v14)` deployment target so `libclaudock_ffi.a` links cleanly without macOS version warnings.
+MACOSX_DEPLOYMENT_TARGET = { value = "14.0", force = false }

@@ -303,7 +303,7 @@ struct MonitorView: View {
         case .nearLimit: return "Less than 10% left in a limit, or low Console credit"
         case .full: return "A limit is used up until it resets, or no Console credit is left"
         case .attention: return "Needs a sign-in, or the last reading failed"
-        case .untracked: return "A profile to import, a third-party endpoint, a profile without a credit or budget set, or not read yet"
+        case .untracked: return "A profile to import, a third-party endpoint, an inference-token-only subscription, a profile without a credit or budget set, or not read yet"
         }
     }
     private func groupHeader(_ group: AccountGroup, collapsed: Bool) -> some View {
@@ -448,9 +448,16 @@ private struct AccountRow: View, Equatable {
                 } else if let plan = account.plan {
                     badge(plan.displayName, help: plan.explanation, accessibilityLabel: "Subscription: \(plan.displayName)")
                 }
+                if account.isInferenceTokenOnly {
+                    badge(
+                        "Token",
+                        help: "Inference token saved — Claude Code launches work; sign in to monitor usage quota",
+                        accessibilityLabel: "Inference token saved"
+                    )
+                }
                 Spacer()
                 if account.loading { ProgressView().controlSize(.mini) }
-                else if account.error != nil && !account.profile.isVertex {
+                else if account.error != nil && !account.profile.isVertex && !account.isInferenceTokenOnly {
                     Text(account.snapshot == nil ? "NEEDS ATTENTION" : "STALE")
                         .font(.system(size: 8, weight: .bold, design: .monospaced)).tracking(0.7).foregroundStyle(accent)
                 } else if account.credit?.isLow == true {
@@ -519,7 +526,10 @@ private struct AccountRow: View, Equatable {
                         .font(.system(size: 10)).foregroundStyle(muted)
                 }
             }
-            if let error = account.error {
+            if account.isInferenceTokenOnly {
+                Text("Inference token active · usable for Claude Code. Sign in in Manage profiles to track live usage quota.")
+                    .font(.system(size: 11)).foregroundStyle(muted).lineSpacing(3)
+            } else if let error = account.error {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(error.localizedDescription)
                     if let retry = account.retryAt { Text("Retry after \(retry.formatted(date: .omitted, time: .shortened))") }

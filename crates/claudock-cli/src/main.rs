@@ -1712,13 +1712,22 @@ fn run_usage(home: &Path, max_age: Duration, as_json: bool) -> Result<ExitCode, 
                 }
             }
             UsageResult::Cached(reading, reason) => {
-                let note = format!(
-                    "{}; showing reading from {}.",
-                    stale_reason(&reason),
-                    age_text(reading.snapshot.fetched_at)
-                );
+                let has_inference_token = AccountAvailability::needs_sign_in(&reason)
+                    && MintTokenStore::has_usable_token(profile, home, Utc::now());
+                let note = if has_inference_token {
+                    format!(
+                        "inference token active; sign in to refresh quota; showing reading from {}.",
+                        age_text(reading.snapshot.fetched_at)
+                    )
+                } else {
+                    format!(
+                        "{}; showing reading from {}.",
+                        stale_reason(&reason),
+                        age_text(reading.snapshot.fetched_at)
+                    )
+                };
                 if as_json {
-                    json_rows.push(json!({
+                    let mut row = json!({
                         "profile": name,
                         "command": profile.command,
                         "status": "cached",
@@ -1727,7 +1736,11 @@ fn run_usage(home: &Path, max_age: Duration, as_json: bool) -> Result<ExitCode, 
                         "reading": reading,
                         "note": note,
                         "errorCode": reason.code(),
-                    }));
+                    });
+                    if has_inference_token {
+                        row["hasInferenceToken"] = json!(true);
+                    }
+                    json_rows.push(row);
                 } else {
                     write_error(&format!("{}: {note}", field(&name)));
                     for window in &reading.snapshot.windows {
@@ -1744,17 +1757,35 @@ fn run_usage(home: &Path, max_age: Duration, as_json: bool) -> Result<ExitCode, 
                 }
             }
             UsageResult::Failed(error) => {
-                failed = true;
-                if as_json {
-                    json_rows.push(json!({
-                        "profile": name,
-                        "command": profile.command,
-                        "status": "failed",
-                        "errorCode": error.code(),
-                        "error": error.to_string(),
-                    }));
+                let has_inference_token = AccountAvailability::needs_sign_in(&error)
+                    && MintTokenStore::has_usable_token(profile, home, Utc::now());
+                if has_inference_token {
+                    let note = "inference token active (usable with claudock run); sign in to monitor subscription quota.";
+                    if as_json {
+                        json_rows.push(json!({
+                            "profile": name,
+                            "command": profile.command,
+                            "status": "skipped",
+                            "hasInferenceToken": true,
+                            "note": note,
+                            "errorCode": error.code(),
+                        }));
+                    } else {
+                        write_error(&format!("{}: {note}", field(&name)));
+                    }
                 } else {
-                    write_error(&format!("{}: {error}", field(&name)));
+                    failed = true;
+                    if as_json {
+                        json_rows.push(json!({
+                            "profile": name,
+                            "command": profile.command,
+                            "status": "failed",
+                            "errorCode": error.code(),
+                            "error": error.to_string(),
+                        }));
+                    } else {
+                        write_error(&format!("{}: {error}", field(&name)));
+                    }
                 }
             }
         }
@@ -1866,29 +1897,48 @@ fn run_available(
         }
 
         let result = fetcher.reading(profile, max_age, |p| subscription_reading(p, home));
-        let (reading, error) = match result {
-            UsageResult::Current(r) => (r, None),
+        let (reading, error, has_inference_token) = match result {
+            UsageResult::Current(r) => (r, None, false),
             UsageResult::Cached(r, reason) => {
-                write_error(&format!(
-                    "{}: {}; using reading from {}.",
-                    field(&name),
-                    stale_reason(&reason),
-                    age_text(r.snapshot.fetched_at)
-                ));
-                (r, Some(reason))
+                let has_token = AccountAvailability::needs_sign_in(&reason)
+                    && MintTokenStore::has_usable_token(profile, home, now);
+                if has_token {
+                    write_error(&format!(
+                        "{}: not listed; inference token active (usable with claudock run), no live subscription quota to compare.",
+                        field(&name)
+                    ));
+                } else {
+                    write_error(&format!(
+                        "{}: {}; using reading from {}.",
+                        field(&name),
+                        stale_reason(&reason),
+                        age_text(r.snapshot.fetched_at)
+                    ));
+                }
+                (r, Some(reason), has_token)
             }
             UsageResult::Failed(err) => {
-                write_error(&format!("{}: not listed; {err}", field(&name)));
+                if AccountAvailability::needs_sign_in(&err)
+                    && MintTokenStore::has_usable_token(profile, home, now)
+                {
+                    write_error(&format!(
+                        "{}: not listed; inference token active (usable with claudock run), no live subscription quota to compare.",
+                        field(&name)
+                    ));
+                } else {
+                    write_error(&format!("{}: not listed; {err}", field(&name)));
+                }
                 continue;
             }
         };
 
-        let status = AccountAvailability::classify_with_credit(
+        let status = AccountAvailability::classify_with_options(
             profile,
             Some(&reading.snapshot),
             error.as_ref(),
             None,
             false,
+            has_inference_token,
             now,
         );
         let Some(headroom) = reading.snapshot.headroom(now) else {

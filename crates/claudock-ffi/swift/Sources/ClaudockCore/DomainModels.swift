@@ -600,6 +600,7 @@ public enum AccountAvailability: String, CaseIterable, Sendable {
         error: MonitorError?,
         credit: APICreditStatus?,
         creditFailed: Bool = false,
+        hasInferenceToken: Bool = false,
         now: Date
     ) -> AccountAvailability {
         if profile.isVertex || profile.discoveryNote != nil || profile.authKind.isEndpoint || profile.authKind == .codex {
@@ -611,7 +612,9 @@ public enum AccountAvailability: String, CaseIterable, Sendable {
             if credit.left <= 0 { return .full }
             return credit.isLow ? .nearLimit : .available
         }
-        if let error, needsSignIn(error) { return .attention }
+        if let error, needsSignIn(error) {
+            return (profile.authKind == .subscription && hasInferenceToken) ? .untracked : .attention
+        }
         guard let headroom = snapshot?.headroom(at: now) else { return error == nil ? .untracked : .attention }
         if headroom.isFull { return .full }
         return headroom.percentLeft < nearLimitPercent ? .nearLimit : .available
@@ -1228,6 +1231,7 @@ public struct AccountReading: Equatable, Sendable {
     public var credit: APICreditStatus?
     public var creditError: String?
     public var organization: String?
+    public var hasInferenceToken: Bool
 
     public init(
         email: String? = nil,
@@ -1236,7 +1240,8 @@ public struct AccountReading: Equatable, Sendable {
         error: MonitorError? = nil,
         credit: APICreditStatus? = nil,
         creditError: String? = nil,
-        organization: String? = nil
+        organization: String? = nil,
+        hasInferenceToken: Bool = false
     ) {
         self.email = email
         self.plan = plan
@@ -1245,6 +1250,7 @@ public struct AccountReading: Equatable, Sendable {
         self.credit = credit
         self.creditError = creditError
         self.organization = organization
+        self.hasInferenceToken = hasInferenceToken
     }
 
     init(kernel: KernelAccountReading) {
@@ -1255,6 +1261,7 @@ public struct AccountReading: Equatable, Sendable {
         self.credit = kernel.credit.map(APICreditStatus.init(kernel:))
         self.creditError = kernel.creditError
         self.organization = kernel.organization
+        self.hasInferenceToken = kernel.hasInferenceToken
     }
 }
 

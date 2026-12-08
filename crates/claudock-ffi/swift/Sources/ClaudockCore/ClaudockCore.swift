@@ -157,6 +157,23 @@ public struct KernelAccountReading: Decodable, Equatable, Sendable {
     public let credit: KernelCreditStatus?
     public let creditError: String?
     public let organization: String?
+    public let hasInferenceToken: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case email, plan, usage, error, credit, creditError, organization, hasInferenceToken
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.email = try container.decodeIfPresent(String.self, forKey: .email)
+        self.plan = try container.decodeIfPresent(String.self, forKey: .plan)
+        self.usage = try container.decodeIfPresent(KernelFetchRowResult.self, forKey: .usage)
+        self.error = try container.decodeIfPresent(KernelError.self, forKey: .error)
+        self.credit = try container.decodeIfPresent(KernelCreditStatus.self, forKey: .credit)
+        self.creditError = try container.decodeIfPresent(String.self, forKey: .creditError)
+        self.organization = try container.decodeIfPresent(String.self, forKey: .organization)
+        self.hasInferenceToken = try container.decodeIfPresent(Bool.self, forKey: .hasInferenceToken) ?? false
+    }
 }
 
 public struct KernelCredentialDetails: Decodable, Equatable, Sendable {

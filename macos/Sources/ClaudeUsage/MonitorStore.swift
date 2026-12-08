@@ -16,6 +16,8 @@ struct AccountState: Identifiable, Equatable {
     var creditError: String?
     /// A Console-login profile's organization from Claude Code's `.claude.json`: untrusted display text.
     var organization: String?
+    /// Whether this subscription profile has a usable saved inference token when OAuth sign-in is unavailable.
+    var hasInferenceToken = false
 
     /// The subscription quota part of the row, kept by `UsageRow`'s rules.
     var usage: UsageRow {
@@ -23,10 +25,19 @@ struct AccountState: Identifiable, Equatable {
         set { snapshot = newValue.snapshot; plan = newValue.plan; error = newValue.error; retryAt = newValue.retryAt }
     }
 
+    /// True when a subscription profile cannot monitor quota because its OAuth login needs sign-in,
+    /// yet still has an active/saved inference token so Claude Code launches keep working.
+    var isInferenceTokenOnly: Bool {
+        !profile.isVertex && profile.discoveryNote == nil
+            && profile.authKind == .subscription
+            && hasInferenceToken
+            && error.map(AccountAvailability.needsSignIn) == true
+    }
+
     /// Whether the account has room left at `now`, for the Accounts filters, groups, and sort.
     func availability(at now: Date) -> AccountAvailability {
         AccountAvailability.classify(profile: profile, snapshot: snapshot, error: error, credit: credit,
-                                     creditFailed: creditError != nil, now: now)
+                                     creditFailed: creditError != nil, hasInferenceToken: hasInferenceToken, now: now)
     }
 
     /// The share left, 0 to 100: of the tightest subscription limit, or of the Console credit. nil without a reading,
@@ -280,6 +291,7 @@ func accountDetails(_ profile: Profile, knownPlan: SubscriptionPlan?) -> (email:
         max(profileError == nil ? 0 : 1, accounts.filter {
             guard !$0.profile.isVertex, !$0.profile.authKind.isEndpoint, $0.profile.authKind != .codex else { return false }
             if $0.profile.authKind.tracksCredit { return $0.credit?.isLow == true }
+            if $0.isInferenceTokenOnly { return false }
             return $0.error != nil || ($0.snapshot?.peak ?? 0) >= 90
         }.count)
     }
@@ -345,7 +357,10 @@ func accountDetails(_ profile: Profile, knownPlan: SubscriptionPlan?) -> (email:
             let cached = await Task.detached(priority: .utility) { UsageCache.entries(for: profiles) }.value
             var cachedAccounts = accounts
             for index in cachedAccounts.indices {
-                if let entry = cached[cachedAccounts[index].id] { cachedAccounts[index].usage.merge(entry) }
+                if let entry = cached[cachedAccounts[index].id] {
+                    cachedAccounts[index].usage.merge(entry)
+                    if cachedAccounts[index].error == nil { cachedAccounts[index].hasInferenceToken = false }
+                }
             }
             if cachedAccounts != accounts { accounts = cachedAccounts }
             statusChanged?()
@@ -379,6 +394,7 @@ func accountDetails(_ profile: Profile, knownPlan: SubscriptionPlan?) -> (email:
                     updated.error = reading.error
                     updated.retryAt = nil
                 }
+                updated.hasInferenceToken = updated.error == nil ? false : reading.hasInferenceToken
                 if creditSaves[profile.id] == creditSave {
                     updated.credit = reading.credit
                     updated.creditError = reading.creditError

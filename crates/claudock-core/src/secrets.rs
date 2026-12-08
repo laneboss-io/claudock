@@ -1296,6 +1296,14 @@ pub enum MintTokenStatus {
     Imported { expires_at: Option<DateTime<Utc>> },
 }
 
+impl MintTokenStatus {
+    /// Returns `true` when the saved inference token is usable for launching Claude Code
+    /// (`Active` browser-minted token or non-expired `Imported` pasted token).
+    pub fn is_usable(&self) -> bool {
+        matches!(self, Self::Active { .. } | Self::Imported { .. })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredMintToken {
     version: u32,
@@ -1367,6 +1375,14 @@ impl MintTokenStore {
             return Ok(MintTokenStatus::NotConfigured);
         };
         Ok(Self::classify_status(&token, now))
+    }
+
+    /// Returns `true` iff `profile` has an `Active` or non-expired `Imported` inference token.
+    /// Missing, expired, mismatched, unsupported, or unreadable tokens return `false`.
+    pub fn has_usable_token(profile: &Profile, home: impl AsRef<Path>, now: DateTime<Utc>) -> bool {
+        Self::status(profile, home, now)
+            .map(|status| status.is_usable())
+            .unwrap_or(false)
     }
 
     pub fn classify_status(token: &MintToken, now: DateTime<Utc>) -> MintTokenStatus {
@@ -2527,10 +2543,10 @@ mod tests {
         let decoded_v1 = MintTokenStore::decode(&v1_bytes).unwrap();
         assert!(decoded_v1.identity_verified());
         assert_eq!(decoded_v1.provenance, MintTokenProvenance::Browser);
-        assert!(matches!(
-            MintTokenStore::classify_status(&decoded_v1, now),
-            MintTokenStatus::Active { .. }
-        ));
+        let v1_status = MintTokenStore::classify_status(&decoded_v1, now);
+        assert!(matches!(v1_status, MintTokenStatus::Active { .. }));
+        assert!(v1_status.is_usable());
+        assert!(!MintTokenStatus::NotConfigured.is_usable());
 
         // Hex-encoded v1 record.
         let hex = format!("{}\n", hex_lower(&v1_bytes));
@@ -2549,16 +2565,18 @@ mod tests {
         let decoded_v2 = MintTokenStore::decode(&encoded).unwrap();
         assert_eq!(decoded_v2.provenance, MintTokenProvenance::Pasted);
         assert_eq!(decoded_v2.access_token(), "sk-ant-oat01-pasted_ABC.123");
+        let v2_status = MintTokenStore::classify_status(&decoded_v2, now);
         assert!(matches!(
-            MintTokenStore::classify_status(&decoded_v2, now),
+            v2_status,
             MintTokenStatus::Imported {
                 expires_at: Some(_)
             }
         ));
-        assert!(matches!(
-            MintTokenStore::classify_status(&decoded_v2, now + chrono::Duration::hours(3)),
-            MintTokenStatus::Expired { .. }
-        ));
+        assert!(v2_status.is_usable());
+        let v2_expired =
+            MintTokenStore::classify_status(&decoded_v2, now + chrono::Duration::hours(3));
+        assert!(matches!(v2_expired, MintTokenStatus::Expired { .. }));
+        assert!(!v2_expired.is_usable());
     }
 
     #[test]

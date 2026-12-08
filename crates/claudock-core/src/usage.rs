@@ -416,6 +416,20 @@ impl AccountAvailability {
         credit_failed: bool,
         now: DateTime<Utc>,
     ) -> Self {
+        Self::classify_with_options(profile, snapshot, error, credit, credit_failed, false, now)
+    }
+
+    /// Full availability classification including Console/Vertex credit and whether a subscription
+    /// profile has a usable saved inference token (`MintTokenStatus::Active` or `Imported`).
+    pub fn classify_with_options(
+        profile: &Profile,
+        snapshot: Option<&UsageSnapshot>,
+        error: Option<&MonitorError>,
+        credit: Option<&APICreditStatus>,
+        credit_failed: bool,
+        has_inference_token: bool,
+        now: DateTime<Utc>,
+    ) -> Self {
         if profile.is_vertex
             || profile.discovery_note.is_some()
             || profile.auth_kind == ProfileAuthKind::Endpoint
@@ -440,7 +454,11 @@ impl AccountAvailability {
             };
         }
         if error.is_some_and(Self::needs_sign_in) {
-            return Self::Attention;
+            return if profile.auth_kind == ProfileAuthKind::Subscription && has_inference_token {
+                Self::Untracked
+            } else {
+                Self::Attention
+            };
         }
         let Some(headroom) = snapshot.and_then(|s| s.headroom(now)) else {
             return if error.is_none() {
@@ -1590,6 +1608,122 @@ mod tests {
                 now
             ),
             AccountAvailability::Available
+        );
+    }
+
+    #[test]
+    fn inference_token_classifies_needs_sign_in_subscription_as_untracked() {
+        let now = instant();
+        let sub = Profile::new("claude-synth", "/tmp/synth");
+        let live_avail = make_reading(40.0, now, SubscriptionPlan::Max20x).snapshot;
+        let live_near = make_reading(95.0, now, SubscriptionPlan::Max20x).snapshot;
+        let live_full = make_reading(100.0, now, SubscriptionPlan::Max20x).snapshot;
+
+        let sign_in_errors = [
+            MonitorError::NoCredentials,
+            MonitorError::LoginRequired,
+            MonitorError::Expired,
+            MonitorError::Unauthorized,
+            MonitorError::RefreshUncertain,
+            MonitorError::PermissionDenied,
+        ];
+        for err in &sign_in_errors {
+            assert_eq!(
+                AccountAvailability::classify_with_options(
+                    &sub,
+                    None,
+                    Some(err),
+                    None,
+                    false,
+                    true,
+                    now
+                ),
+                AccountAvailability::Untracked,
+                "sign-in error {err:?} with usable inference token should be Untracked"
+            );
+            assert_eq!(
+                AccountAvailability::classify_with_options(
+                    &sub,
+                    Some(&live_avail),
+                    Some(err),
+                    None,
+                    false,
+                    true,
+                    now
+                ),
+                AccountAvailability::Untracked,
+                "cached sign-in error {err:?} with usable inference token should be Untracked"
+            );
+            assert_eq!(
+                AccountAvailability::classify_with_options(
+                    &sub,
+                    None,
+                    Some(err),
+                    None,
+                    false,
+                    false,
+                    now
+                ),
+                AccountAvailability::Attention,
+                "sign-in error {err:?} without usable inference token must remain Attention"
+            );
+            assert_eq!(
+                AccountAvailability::classify(&sub, None, Some(err), now),
+                AccountAvailability::Attention,
+                "legacy classify must default has_inference_token = false"
+            );
+        }
+
+        // Healthy live readings stay governed by headroom even when an inference token is saved.
+        assert_eq!(
+            AccountAvailability::classify_with_options(
+                &sub,
+                Some(&live_avail),
+                None,
+                None,
+                false,
+                true,
+                now
+            ),
+            AccountAvailability::Available
+        );
+        assert_eq!(
+            AccountAvailability::classify_with_options(
+                &sub,
+                Some(&live_near),
+                None,
+                None,
+                false,
+                true,
+                now
+            ),
+            AccountAvailability::NearLimit
+        );
+        assert_eq!(
+            AccountAvailability::classify_with_options(
+                &sub,
+                Some(&live_full),
+                None,
+                None,
+                false,
+                true,
+                now
+            ),
+            AccountAvailability::Full
+        );
+
+        // Non-sign-in errors without a snapshot still require attention even with a token.
+        assert_eq!(
+            AccountAvailability::classify_with_options(
+                &sub,
+                None,
+                Some(&MonitorError::Network),
+                None,
+                false,
+                true,
+                now
+            ),
+            AccountAvailability::Attention
         );
     }
 }

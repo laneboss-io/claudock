@@ -206,6 +206,8 @@ The one-shot `claudock usage` command reads quota without rotating credentials. 
 
 Long-lived mint credentials are separate from full-scope refreshable credentials. Browser PKCE authorization requests `user:inference` and a one-year lifetime. The server-reported expiry is stored; normal quota OAuth remains available for background refresh. Minting cannot eliminate the usage API's scope requirement.
 
+When a subscription profile's 30-day `user:profile` OAuth login expires or is unavailable (any `AccountAvailability.needsSignIn` failure) while an active or non-expired pasted inference token is saved, `AccountAvailability` classifies the profile as `.untracked` rather than `.attention` and `MonitorStore.attentionCount` excludes it: Claude Code launches continue working via the saved inference token while live quota monitoring requires signing in again. Expired, account-mismatched, missing, or unreadable inference tokens still classify as `.attention`.
+
 ## Shell ownership and external providers
 
 Adapter v4 defines no `claude-auto` function. At source time, it removes an older generated function only when its current body matches `_claudock_auto_body`, then forgets that ownership record. This cleanup runs even if the registry emitter fails. Existing aliases/functions/executables and user-modified generated functions keep precedence, including legacy named-profile wrappers. New profiles cannot use the reserved `default` or `auto` names.

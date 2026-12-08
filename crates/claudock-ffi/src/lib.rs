@@ -2,14 +2,14 @@ use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, SecondsFormat, U
 use claudock_core::profile::service_name;
 use claudock_core::{
     APICreditAmount, APICreditError, APICreditStatus, APICreditStore, APIKeyError, APIKeyStore,
-    CalendarTimeZone, ClaudeExecutable, ConsoleAPIKey, ConsoleLogin, ConsoleLoginError,
-    CredentialStore, EndpointAPIKey, EndpointConfiguration, EndpointError, EndpointKeyError,
-    EndpointKeyStore, InferenceTokenPolicy, InferenceTokenPolicyError, LaunchCommand,
-    ManagementError, MintTokenError, MintTokenFlow, MintTokenStatus, MintTokenStore, MonitorError,
-    Profile, ProfileAuthKind, ProfileKeychainItems, ProfileManager, ProfileStore, SessionAnalytics,
-    SessionAnalyticsCache, SharedProfileWorkspace, SharedWorkspaceSyncOptions, ShellIntegration,
-    ShellIntegrationError, UsageCache, UsageCacheContents, UsageClient, UsageFetcher, UsageReading,
-    UsageResult, VertexConfiguration,
+    AccountAvailability, CalendarTimeZone, ClaudeExecutable, ConsoleAPIKey, ConsoleLogin,
+    ConsoleLoginError, CredentialStore, EndpointAPIKey, EndpointConfiguration, EndpointError,
+    EndpointKeyError, EndpointKeyStore, InferenceTokenPolicy, InferenceTokenPolicyError,
+    LaunchCommand, ManagementError, MintTokenError, MintTokenFlow, MintTokenStatus, MintTokenStore,
+    MonitorError, Profile, ProfileAuthKind, ProfileKeychainItems, ProfileManager, ProfileStore,
+    SessionAnalytics, SessionAnalyticsCache, SharedProfileWorkspace, SharedWorkspaceSyncOptions,
+    ShellIntegration, ShellIntegrationError, UsageCache, UsageCacheContents, UsageClient,
+    UsageFetcher, UsageReading, UsageResult, VertexConfiguration,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -507,11 +507,21 @@ pub unsafe extern "C" fn claudock_read_account_json(request_json: *const c_char)
         } else {
             None
         };
+        let has_inference_token = match &usage {
+            UsageResult::Failed(err) | UsageResult::Cached(_, err)
+                if profile.auth_kind == ProfileAuthKind::Subscription
+                    && AccountAvailability::needs_sign_in(err) =>
+            {
+                MintTokenStore::has_usable_token(profile, &req.home, Utc::now())
+            }
+            _ => false,
+        };
         let email = ProfileStore::email(profile, &req.home);
         Ok(json!({
             "email": email,
             "plan": plan,
             "usage": usage_result_json(usage),
+            "hasInferenceToken": has_inference_token,
         }))
     })
 }

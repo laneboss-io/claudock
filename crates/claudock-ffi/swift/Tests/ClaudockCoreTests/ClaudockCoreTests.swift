@@ -587,4 +587,150 @@ final class ClaudockCoreTests: XCTestCase {
             }
         }
     }
+
+    func testReadAccountReportsHasInferenceTokenForSignInFailuresThroughFFI() throws {
+        try withTempHome { home in
+            try withFileCredentialStore(in: home) {
+                let sub = try ProfileManager.add(name: "tokenonly", home: home.path)
+                let cfgURL = URL(fileURLWithPath: sub.configDirectory, isDirectory: true)
+                let acctUUID = UUID().uuidString.lowercased()
+                let orgUUID = UUID().uuidString.lowercased()
+                let now = Date()
+                let fetcher = UsageFetcher(home: home.path, lockWait: 2)
+                defer { fetcher.finish() }
+
+                // 1. No OAuth credentials and no inference token -> hasInferenceToken == false -> .attention.
+                let readingNone = fetcher.readAccount(sub, maxAge: 0, renew: false)
+                XCTAssertEqual(readingNone.usage, .failed(.noCredentials))
+                XCTAssertFalse(readingNone.hasInferenceToken)
+                XCTAssertEqual(
+                    AccountAvailability.classify(
+                        profile: sub,
+                        snapshot: nil,
+                        error: .noCredentials,
+                        credit: nil,
+                        hasInferenceToken: readingNone.hasInferenceToken,
+                        now: now
+                    ),
+                    .attention
+                )
+
+                // 2. Active pasted-unverified inference token -> hasInferenceToken == true -> .untracked.
+                _ = try MintTokenStore.importToken(
+                    raw: "sk-ant-oat01-ffi_inference_only_token_1",
+                    profile: sub,
+                    expiresAt: now.addingTimeInterval(3600),
+                    home: home.path
+                )
+                let readingImported = fetcher.readAccount(sub, maxAge: 0, renew: false)
+                XCTAssertEqual(readingImported.usage, .failed(.noCredentials))
+                XCTAssertTrue(readingImported.hasInferenceToken)
+                XCTAssertEqual(
+                    AccountAvailability.classify(
+                        profile: sub,
+                        snapshot: nil,
+                        error: .noCredentials,
+                        credit: nil,
+                        hasInferenceToken: readingImported.hasInferenceToken,
+                        now: now
+                    ),
+                    .untracked
+                )
+
+                // 3. Expired inference token -> hasInferenceToken == false -> .attention.
+                _ = try MintTokenStore.importToken(
+                    raw: "sk-ant-oat01-ffi_expired_token_2",
+                    profile: sub,
+                    expiresAt: now.addingTimeInterval(-60),
+                    home: home.path
+                )
+                let readingExpired = fetcher.readAccount(sub, maxAge: 0, renew: false)
+                XCTAssertEqual(readingExpired.usage, .failed(.noCredentials))
+                XCTAssertFalse(readingExpired.hasInferenceToken)
+                XCTAssertEqual(
+                    AccountAvailability.classify(
+                        profile: sub,
+                        snapshot: nil,
+                        error: .noCredentials,
+                        credit: nil,
+                        hasInferenceToken: readingExpired.hasInferenceToken,
+                        now: now
+                    ),
+                    .attention
+                )
+
+                // 4. Mismatched account identity -> hasInferenceToken == false -> .attention.
+                let state1: [String: Any] = [
+                    "oauthAccount": ["accountUuid": acctUUID, "organizationUuid": orgUUID],
+                ]
+                try JSONSerialization.data(withJSONObject: state1)
+                    .write(to: cfgURL.appendingPathComponent(".claude.json"))
+                _ = try MintTokenStore.importToken(
+                    raw: "sk-ant-oat01-ffi_bound_token_3",
+                    profile: sub,
+                    expiresAt: now.addingTimeInterval(3600),
+                    home: home.path
+                )
+                let otherState: [String: Any] = [
+                    "oauthAccount": [
+                        "accountUuid": UUID().uuidString.lowercased(),
+                        "organizationUuid": orgUUID,
+                    ],
+                ]
+                try JSONSerialization.data(withJSONObject: otherState)
+                    .write(to: cfgURL.appendingPathComponent(".claude.json"))
+                let readingMismatch = fetcher.readAccount(sub, maxAge: 0, renew: false)
+                XCTAssertEqual(readingMismatch.usage, .failed(.noCredentials))
+                XCTAssertFalse(readingMismatch.hasInferenceToken)
+
+                // 5. Restore matching account identity + write fresh usage cache -> Current reading skips lookup (false).
+                try JSONSerialization.data(withJSONObject: state1)
+                    .write(to: cfgURL.appendingPathComponent(".claude.json"))
+                let readingRestored = fetcher.readAccount(sub, maxAge: 0, renew: false)
+                XCTAssertTrue(readingRestored.hasInferenceToken)
+
+                let claudock = home.appendingPathComponent("Library/Application Support/Claudock", isDirectory: true)
+                let svc = CredentialStore.serviceName(for: sub)
+                let fmt = ISO8601DateFormatter()
+                fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                let cache: [String: Any] = [
+                    "version": 1,
+                    "profiles": [
+                        svc: [
+                            "reading": [
+                                "plan": "max20x",
+                                "fetchedAt": fmt.string(from: now),
+                                "windows": [[
+                                    "id": "five_hour",
+                                    "title": "5-hour session",
+                                    "percent": 25.0,
+                                    "resetsAt": "2031-03-04T05:06:07.000Z",
+                                ]],
+                                "extraUsageEnabled": false,
+                            ],
+                        ],
+                    ],
+                ]
+                try JSONSerialization.data(withJSONObject: cache, options: [.sortedKeys])
+                    .write(to: claudock.appendingPathComponent("usage-cache.json"))
+                let readingHealthy = fetcher.readAccount(sub, maxAge: 300, renew: false)
+                guard case .current(let live)? = readingHealthy.usage else {
+                    XCTFail("expected current cached reading")
+                    return
+                }
+                XCTAssertFalse(readingHealthy.hasInferenceToken)
+                XCTAssertEqual(
+                    AccountAvailability.classify(
+                        profile: sub,
+                        snapshot: live.snapshot,
+                        error: nil,
+                        credit: nil,
+                        hasInferenceToken: readingHealthy.hasInferenceToken,
+                        now: now
+                    ),
+                    .available
+                )
+            }
+        }
+    }
 }

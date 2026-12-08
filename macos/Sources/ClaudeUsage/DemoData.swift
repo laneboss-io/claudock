@@ -54,14 +54,6 @@ enum DemoData {
         }
         return UsageSnapshot(windows: windows, fetchedAt: now)
     }
-    /// Stands in for an inference-token Keychain lookup in previews: blocks for about as
-    /// long as a `security` subprocess (30–80 ms) and reports no token, without reading
-    /// Keychain or files.
-    static func mintStatus(profile: Profile) -> MintTokenStatus {
-        let seed = profile.command.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xFFFF }
-        Thread.sleep(forTimeInterval: 0.030 + Double(seed % 51) / 1000)
-        return .notConfigured
-    }
     /// Stands in for an API-key Keychain lookup in previews: the synthetic key is always saved.
     static func apiKeySaved(profile: Profile) -> Bool { profile.authKind == .apiKey }
     /// Stands in for the Console sign-in Keychain check in previews: the synthetic profile is signed in.

@@ -290,14 +290,6 @@ impl CredentialStore {
         )
     }
 
-    pub fn inference_service(profile: &Profile) -> String {
-        namespaced_service(
-            "Claudock-inference-",
-            &profile.command,
-            &profile.config_directory,
-        )
-    }
-
     pub fn read(profile: &Profile, home: impl AsRef<Path>) -> Result<Credentials, MonitorError> {
         Self::read_stored(profile, home)?.credentials()
     }

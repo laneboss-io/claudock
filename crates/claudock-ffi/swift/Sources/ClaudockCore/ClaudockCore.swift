@@ -157,23 +157,6 @@ public struct KernelAccountReading: Decodable, Equatable, Sendable {
     public let credit: KernelCreditStatus?
     public let creditError: String?
     public let organization: String?
-    public let hasInferenceToken: Bool
-
-    private enum CodingKeys: String, CodingKey {
-        case email, plan, usage, error, credit, creditError, organization, hasInferenceToken
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.email = try container.decodeIfPresent(String.self, forKey: .email)
-        self.plan = try container.decodeIfPresent(String.self, forKey: .plan)
-        self.usage = try container.decodeIfPresent(KernelFetchRowResult.self, forKey: .usage)
-        self.error = try container.decodeIfPresent(KernelError.self, forKey: .error)
-        self.credit = try container.decodeIfPresent(KernelCreditStatus.self, forKey: .credit)
-        self.creditError = try container.decodeIfPresent(String.self, forKey: .creditError)
-        self.organization = try container.decodeIfPresent(String.self, forKey: .organization)
-        self.hasInferenceToken = try container.decodeIfPresent(Bool.self, forKey: .hasInferenceToken) ?? false
-    }
 }
 
 public struct KernelCredentialDetails: Decodable, Equatable, Sendable {
@@ -190,28 +173,6 @@ public struct KernelConsoleLoginStatus: Decodable, Equatable, Sendable {
     public let signedIn: Bool
     public let organizationName: String?
     public let service: String
-}
-
-public struct KernelMintTokenStatus: Decodable, Equatable, Sendable {
-    public let status: String
-    public let expiresAt: Date?
-    public let identityVerified: Bool
-}
-
-public struct KernelMintTokenDeleteResult: Decodable, Equatable, Sendable {
-    public let deleted: Bool
-    public let service: String
-}
-
-public struct KernelMintTokenFlowStart: Decodable, Equatable, Sendable {
-    public let flowId: String
-    public let authorizationURL: String
-}
-
-public struct KernelMintTokenFlowResult: Decodable, Equatable, Sendable {
-    public let expiresAt: Date?
-    public let provenance: String
-    public let identityVerified: Bool
 }
 
 public struct KernelKeychainItem: Decodable, Equatable, Sendable {
@@ -681,74 +642,6 @@ public enum ClaudockKernel {
         return try callJSON(Req(home: home, profile: profile), claudock_console_login_status_json)
     }
 
-    public static func mintTokenStatus(
-        profile: KernelProfile,
-        home: String,
-        now: Date = Date()
-    ) throws -> KernelMintTokenStatus {
-        struct Req: Encodable {
-            let home: String
-            let profile: KernelProfile
-            let nowUnixMs: Int64
-        }
-        let ms = Int64((now.timeIntervalSince1970 * 1000.0).rounded())
-        return try callJSON(
-            Req(home: home, profile: profile, nowUnixMs: ms),
-            claudock_mint_token_status_json
-        )
-    }
-
-    public static func importMintToken(
-        _ token: String,
-        profile: KernelProfile,
-        expiresAt: Date? = nil,
-        home: String
-    ) throws -> KernelMintTokenStatus {
-        struct Req: Encodable {
-            let home: String
-            let profile: KernelProfile
-            let token: String
-            let expiresAt: String?
-        }
-        let expText = expiresAt.map { ISO8601DateFormatter().string(from: $0) }
-        return try callJSON(
-            Req(home: home, profile: profile, token: token, expiresAt: expText),
-            claudock_mint_token_import_json
-        )
-    }
-
-    public static func deleteMintToken(
-        profile: KernelProfile,
-        home: String
-    ) throws -> KernelMintTokenDeleteResult {
-        struct Req: Encodable { let home: String; let profile: KernelProfile }
-        return try callJSON(Req(home: home, profile: profile), claudock_mint_token_delete_json)
-    }
-
-    public static func mintTokenFlowStart(
-        profile: KernelProfile,
-        home: String
-    ) throws -> KernelMintTokenFlowStart {
-        struct Req: Encodable { let home: String; let profile: KernelProfile }
-        return try callJSON(Req(home: home, profile: profile), claudock_mint_token_flow_start_json)
-    }
-
-    public static func mintTokenFlowFinish(
-        flowID: String,
-        pastedCode: String,
-        home: String
-    ) throws -> KernelMintTokenFlowResult {
-        struct Req: Encodable {
-            let home: String
-            let flowId: String
-            let pastedCode: String
-        }
-        return try callJSON(
-            Req(home: home, flowId: flowID, pastedCode: pastedCode),
-            claudock_mint_token_flow_finish_json
-        )
-    }
-
     public static func lookupProfileKeychainItems(
         profile: KernelProfile,
         home: String
@@ -813,21 +706,6 @@ public enum ClaudockKernel {
     public static func shellUpgradeIfEnabled(home: String) throws -> Bool {
         let ptr = home.withCString { claudock_shell_upgrade_if_enabled_json($0) }
         return try decodeEnvelope(ptr)
-    }
-
-    // MARK: Token Policy
-
-    public static func isInferenceTokenRequired(home: String) throws -> Bool {
-        let ptr = home.withCString { claudock_require_token_status_json($0) }
-        return try decodeEnvelope(ptr)
-    }
-
-    public static func setInferenceTokenRequired(_ required: Bool, home: String) throws {
-        struct Req: Encodable { let home: String; let required: Bool }
-        let _: Bool = try callJSON(
-            Req(home: home, required: required),
-            claudock_require_token_set_json
-        )
     }
 
     // MARK: Launch & Executable Resolution

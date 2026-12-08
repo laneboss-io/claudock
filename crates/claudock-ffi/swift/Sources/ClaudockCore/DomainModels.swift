@@ -600,7 +600,6 @@ public enum AccountAvailability: String, CaseIterable, Sendable {
         error: MonitorError?,
         credit: APICreditStatus?,
         creditFailed: Bool = false,
-        hasInferenceToken: Bool = false,
         now: Date
     ) -> AccountAvailability {
         if profile.isVertex || profile.discoveryNote != nil || profile.authKind.isEndpoint || profile.authKind == .codex {
@@ -612,9 +611,7 @@ public enum AccountAvailability: String, CaseIterable, Sendable {
             if credit.left <= 0 { return .full }
             return credit.isLow ? .nearLimit : .available
         }
-        if let error, needsSignIn(error) {
-            return (profile.authKind == .subscription && hasInferenceToken) ? .untracked : .attention
-        }
+        if let error, needsSignIn(error) { return .attention }
         guard let headroom = snapshot?.headroom(at: now) else { return error == nil ? .untracked : .attention }
         if headroom.isFull { return .full }
         return headroom.percentLeft < nearLimitPercent ? .nearLimit : .available
@@ -731,7 +728,7 @@ public enum APICreditStore {
     }
 }
 
-// MARK: - Secrets & MintTokenFlow
+// MARK: - Secrets
 
 public struct ConsoleAPIKey: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     let rawInput: String
@@ -798,170 +795,6 @@ public enum ConsoleLogin {
 
     public static func organizationName(profile: Profile, home: String = NSHomeDirectory()) -> String? {
         try? ClaudockKernel.consoleLoginStatus(profile: profile.toKernel(), home: home).organizationName
-    }
-}
-
-public enum MintTokenError: Error, LocalizedError, Equatable, Sendable {
-    case unsupportedProfile, loginRequired, invalidCode, stateMismatch, invalidResponse
-    case accountMismatch, accountChanged, identityUnavailable, network, exchangeFailed
-    case keychainUnavailable, keychainWriteFailed, keychainDeleteFailed, tokenTooLarge
-    case invalidToken, invalidExpiry, tokenExpired
-
-    init(kernelError: KernelError) {
-        switch kernelError.code {
-        case "unsupported_profile": self = .unsupportedProfile
-        case "login_required": self = .loginRequired
-        case "invalid_code": self = .invalidCode
-        case "state_mismatch": self = .stateMismatch
-        case "invalid_response": self = .invalidResponse
-        case "account_mismatch": self = .accountMismatch
-        case "account_changed": self = .accountChanged
-        case "identity_unavailable": self = .identityUnavailable
-        case "network": self = .network
-        case "exchange_failed": self = .exchangeFailed
-        case "keychain_unavailable": self = .keychainUnavailable
-        case "keychain_write_failed": self = .keychainWriteFailed
-        case "keychain_delete_failed": self = .keychainDeleteFailed
-        case "token_too_large": self = .tokenTooLarge
-        case "invalid_token": self = .invalidToken
-        case "invalid_expiry": self = .invalidExpiry
-        case "token_expired": self = .tokenExpired
-        default: self = .invalidResponse
-        }
-    }
-
-    public var errorDescription: String? {
-        switch self {
-        case .unsupportedProfile: return "Choose a supported Claude subscription profile."
-        case .loginRequired: return "Sign in to this profile with Claude Code first, then create its inference token."
-        case .invalidCode: return "Paste the complete authorization code, including its #state suffix."
-        case .stateMismatch: return "This code belongs to a different sign-in attempt. Open the browser again and use the new code."
-        case .invalidResponse: return "The inference token or its saved information is invalid. Replace the token or restart browser authorization."
-        case .accountMismatch: return "The account information does not match this profile. Use the matching account or replace its token."
-        case .accountChanged: return "This profile's login changed while saving its token. Try again with the current account."
-        case .identityUnavailable: return "Claude did not return a verifiable account identity. Keep using the normal Claude Code login."
-        case .network: return "Could not complete authorization with Claude. Open the browser again to retry."
-        case .exchangeFailed: return "Claude rejected this authorization. Open the browser again and use a fresh code."
-        case .keychainUnavailable: return "The inference token's Keychain item is unavailable. Unlock your Mac and try again."
-        case .keychainWriteFailed: return "The inference token could not be saved and verified in Keychain. Your existing Claude login was preserved."
-        case .keychainDeleteFailed: return "The inference token could not be deleted from Keychain. Unlock your Mac and try again."
-        case .tokenTooLarge: return "This token exceeds the supported secure storage size. Your existing Claude login was preserved."
-        case .invalidToken: return "Paste the raw sk-ant-oat01- token, or one complete export CLAUDE_CODE_OAUTH_TOKEN assignment. Do not include other commands."
-        case .invalidExpiry: return "The token expiration date is invalid. Leave it unknown unless you know the actual expiration."
-        case .tokenExpired: return "The imported inference token has expired. Replace it in Manage token."
-        }
-    }
-}
-
-public enum MintTokenProvenance: String, Codable, Equatable, Sendable {
-    case browser, pasted
-}
-
-public struct MintToken: Equatable, Sendable {
-    public let expiresAt: Date?
-    public let provenance: MintTokenProvenance
-    public let identityVerified: Bool
-
-    public init(expiresAt: Date?, provenance: MintTokenProvenance, identityVerified: Bool) {
-        self.expiresAt = expiresAt
-        self.provenance = provenance
-        self.identityVerified = identityVerified
-    }
-}
-
-public enum MintTokenStatus: Equatable, Sendable {
-    case notConfigured
-    case active(expiresAt: Date)
-    case expired(expiresAt: Date)
-    case imported(expiresAt: Date?)
-
-    init(kernel: KernelMintTokenStatus) {
-        switch kernel.status {
-        case "active":
-            if let exp = kernel.expiresAt { self = .active(expiresAt: exp) } else { self = .notConfigured }
-        case "expired":
-            if let exp = kernel.expiresAt { self = .expired(expiresAt: exp) } else { self = .notConfigured }
-        case "pasted-unverified":
-            self = .imported(expiresAt: kernel.expiresAt)
-        default:
-            self = .notConfigured
-        }
-    }
-}
-
-public struct MintTokenFlow: Sendable {
-    public let flowID: String
-    public let authorizationURL: URL
-    private let home: String
-
-    public init(profile: Profile, home: String = NSHomeDirectory()) throws {
-        do {
-            let started = try ClaudockKernel.mintTokenFlowStart(profile: profile.toKernel(), home: home)
-            guard let url = URL(string: started.authorizationURL) else {
-                throw MintTokenError.invalidResponse
-            }
-            self.flowID = started.flowId
-            self.authorizationURL = url
-            self.home = home
-        } catch let error as KernelError {
-            throw MintTokenError(kernelError: error)
-        }
-    }
-
-    public func finish(pastedCode: String) async throws -> MintToken {
-        let id = flowID
-        let homeDir = home
-        return try await Task.detached(priority: .userInitiated) {
-            do {
-                let res = try ClaudockKernel.mintTokenFlowFinish(flowID: id, pastedCode: pastedCode, home: homeDir)
-                let provenance = MintTokenProvenance(rawValue: res.provenance) ?? .browser
-                return MintToken(expiresAt: res.expiresAt, provenance: provenance, identityVerified: res.identityVerified)
-            } catch let error as KernelError {
-                throw MintTokenError(kernelError: error)
-            }
-        }.value
-    }
-}
-
-public enum MintTokenStore {
-    public static func status(
-        profile: Profile,
-        home: String = NSHomeDirectory(),
-        now: Date = Date()
-    ) throws -> MintTokenStatus {
-        do {
-            let status = try ClaudockKernel.mintTokenStatus(profile: profile.toKernel(), home: home, now: now)
-            return MintTokenStatus(kernel: status)
-        } catch let error as KernelError {
-            throw MintTokenError(kernelError: error)
-        }
-    }
-
-    public static func importToken(
-        raw: String,
-        profile: Profile,
-        expiresAt: Date? = nil,
-        home: String = NSHomeDirectory()
-    ) throws -> MintToken {
-        do {
-            let status = try ClaudockKernel.importMintToken(
-                raw,
-                profile: profile.toKernel(),
-                expiresAt: expiresAt,
-                home: home
-            )
-            return MintToken(expiresAt: status.expiresAt, provenance: .pasted, identityVerified: status.identityVerified)
-        } catch let error as KernelError {
-            throw MintTokenError(kernelError: error)
-        }
-    }
-
-    public static func delete(profile: Profile, home: String = NSHomeDirectory()) throws -> Bool {
-        do {
-            return try ClaudockKernel.deleteMintToken(profile: profile.toKernel(), home: home).deleted
-        } catch let error as KernelError {
-            throw MintTokenError(kernelError: error)
-        }
     }
 }
 
@@ -1164,16 +997,6 @@ public enum ShellIntegration {
     }
 }
 
-public enum InferenceTokenPolicy {
-    public static func isRequired(home: String = NSHomeDirectory()) -> Bool {
-        (try? ClaudockKernel.isInferenceTokenRequired(home: home)) ?? false
-    }
-
-    public static func setRequired(_ required: Bool, home: String = NSHomeDirectory()) throws {
-        try ClaudockKernel.setInferenceTokenRequired(required, home: home)
-    }
-}
-
 public enum ClaudeExecutable {
     public static let preferencesDomain = "io.github.claudeusage.ClaudeUsage"
 
@@ -1231,7 +1054,6 @@ public struct AccountReading: Equatable, Sendable {
     public var credit: APICreditStatus?
     public var creditError: String?
     public var organization: String?
-    public var hasInferenceToken: Bool
 
     public init(
         email: String? = nil,
@@ -1240,8 +1062,7 @@ public struct AccountReading: Equatable, Sendable {
         error: MonitorError? = nil,
         credit: APICreditStatus? = nil,
         creditError: String? = nil,
-        organization: String? = nil,
-        hasInferenceToken: Bool = false
+        organization: String? = nil
     ) {
         self.email = email
         self.plan = plan
@@ -1250,7 +1071,6 @@ public struct AccountReading: Equatable, Sendable {
         self.credit = credit
         self.creditError = creditError
         self.organization = organization
-        self.hasInferenceToken = hasInferenceToken
     }
 
     init(kernel: KernelAccountReading) {
@@ -1261,7 +1081,6 @@ public struct AccountReading: Equatable, Sendable {
         self.credit = kernel.credit.map(APICreditStatus.init(kernel:))
         self.creditError = kernel.creditError
         self.organization = kernel.organization
-        self.hasInferenceToken = kernel.hasInferenceToken
     }
 }
 

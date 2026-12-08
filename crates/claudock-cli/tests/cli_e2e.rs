@@ -700,287 +700,6 @@ mod usage_http_e2e {
         let exp_out = String::from_utf8(expired.stdout).unwrap();
         assert!(exp_out.contains("bravo\tPro\t5-hour session\t10.00\t2031-03-04T05:06:07Z\n"));
     }
-
-    #[test]
-    fn blackbox_usage_and_available_with_inference_tokens() {
-        use claudock_core::{
-            MintAccountIdentity, MintToken, MintTokenProvenance, MintTokenStore, Profile,
-        };
-
-        let sb = CliSandbox::new();
-        let live_dir = make_account_dir(sb.home.path(), "live");
-        let pasted_dir = make_account_dir(sb.home.path(), "pasted");
-        let minted_dir = make_account_dir(sb.home.path(), "minted");
-        let cached_dir = make_account_dir(sb.home.path(), "cachedtok");
-
-        let acct_minted = Uuid::new_v4().to_string().to_lowercase();
-        let org_minted = Uuid::new_v4().to_string().to_lowercase();
-        fs::write(
-            Path::new(&minted_dir).join(".claude.json"),
-            serde_json::to_vec(&json!({
-                "oauthAccount": {
-                    "accountUuid": acct_minted,
-                    "organizationUuid": org_minted
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        sb.write_profiles(
-            &json!({
-                "version": 4,
-                "subscriptionOnlyMigration": 1,
-                "suppressedCommands": [],
-                "suppressedDirectories": [],
-                "profiles": [
-                    {
-                        "command": "claude",
-                        "configDirectory": "",
-                        "isVertex": false,
-                        "discoveryNote": "Needs import",
-                        "managed": false,
-                        "registryID": Uuid::new_v4().to_string().to_uppercase()
-                    },
-                    {
-                        "command": "claude-live",
-                        "configDirectory": live_dir,
-                        "isVertex": false,
-                        "managed": true,
-                        "registryID": Uuid::new_v4().to_string().to_uppercase()
-                    },
-                    {
-                        "command": "claude-pasted",
-                        "configDirectory": pasted_dir,
-                        "isVertex": false,
-                        "managed": true,
-                        "registryID": Uuid::new_v4().to_string().to_uppercase()
-                    },
-                    {
-                        "command": "claude-minted",
-                        "configDirectory": minted_dir,
-                        "isVertex": false,
-                        "managed": true,
-                        "registryID": Uuid::new_v4().to_string().to_uppercase()
-                    },
-                    {
-                        "command": "claude-cachedtok",
-                        "configDirectory": cached_dir,
-                        "isVertex": false,
-                        "managed": true,
-                        "registryID": Uuid::new_v4().to_string().to_uppercase()
-                    }
-                ]
-            }),
-            None,
-        );
-
-        let live_tok = "e2e-live-oauth-tok";
-        let cached_tok = "e2e-cached-oauth-tok";
-        let live_svc = service_name("claude-live", &live_dir);
-        let minted_svc = service_name("claude-minted", &minted_dir);
-        let cached_svc = service_name("claude-cachedtok", &cached_dir);
-
-        let minted_profile = Profile::new("claude-minted", &minted_dir);
-        let minted_inf_svc = MintTokenStore::service_name(&minted_profile);
-        let minted_future = chrono::Utc::now() + chrono::Duration::days(300);
-        let browser_mint = MintToken::new(
-            "sk-ant-oat01-e2e_browser_minted_token".to_owned(),
-            Some(minted_future),
-            Some(MintAccountIdentity::new(&acct_minted, &org_minted).unwrap()),
-            MintTokenProvenance::Browser,
-        );
-        let browser_mint_json =
-            String::from_utf8(MintTokenStore::encode(&browser_mint).unwrap()).unwrap();
-
-        // Seed live + cachedtok (valid initially so cache gets populated) + minted (expired OAuth + active browser token).
-        sb.write_credentials_store(&json!({
-            live_svc.clone(): serde_json::to_string(&json!({
-                "claudeAiOauth": {
-                    "accessToken": live_tok,
-                    "refreshToken": "e2e-refresh-live",
-                    "expiresAt": future_ms(),
-                    "scopes": ["user:profile"],
-                    "subscriptionType": "max",
-                    "rateLimitTier": "default_claude_max_20x"
-                }
-            })).unwrap(),
-            cached_svc.clone(): serde_json::to_string(&json!({
-                "claudeAiOauth": {
-                    "accessToken": cached_tok,
-                    "refreshToken": "e2e-refresh-cached",
-                    "expiresAt": future_ms(),
-                    "scopes": ["user:profile"],
-                    "subscriptionType": "pro"
-                }
-            })).unwrap(),
-            minted_svc.clone(): serde_json::to_string(&json!({
-                "claudeAiOauth": {
-                    "accessToken": "e2e-minted-expired-oauth",
-                    "refreshToken": "e2e-refresh-minted",
-                    "expiresAt": expired_ms(),
-                    "scopes": ["user:profile"],
-                    "subscriptionType": "max",
-                    "rateLimitTier": "default_claude_max_5x"
-                }
-            })).unwrap(),
-            minted_inf_svc.clone(): browser_mint_json,
-        }));
-
-        // Save pasted-unverified inference tokens via CLI for `pasted` and `cachedtok`.
-        let set_pasted = sb.run_with_stdin(
-            &["profile", "set-token", "pasted"],
-            &[],
-            Some(b"sk-ant-oat01-e2e_pasted_unverified_tok_1\n"),
-        );
-        assert_eq!(set_pasted.status.code(), Some(0));
-        let set_cached = sb.run_with_stdin(
-            &[
-                "profile",
-                "set-token",
-                "cachedtok",
-                "--expires",
-                "2031-12-31",
-            ],
-            &[],
-            Some(b"sk-ant-oat01-e2e_pasted_unverified_tok_2\n"),
-        );
-        assert_eq!(set_cached.status.code(), Some(0));
-
-        let mut token_map = HashMap::new();
-        token_map.insert(live_tok.to_owned(), "live".to_owned());
-        token_map.insert(cached_tok.to_owned(), "cachedtok".to_owned());
-        let stub = StubServer::start(token_map);
-        stub.set("live", 200, 25.0, 10.0, None);
-        stub.set("cachedtok", 200, 40.0, 20.0, None);
-        let env = [("CLAUDOCK_TEST_USAGE_ENDPOINT", stub.url.as_str())];
-
-        // Seed cache for `cachedtok` while its OAuth token is still valid.
-        let seed = sb.run(&["usage", "--fresh"], &env);
-        assert_eq!(seed.status.code(), Some(0));
-
-        // Now expire `cachedtok`'s OAuth login while keeping its saved inference token intact.
-        let mut store_doc: Value =
-            serde_json::from_slice(&fs::read(&sb.cred_store_path).unwrap()).unwrap();
-        store_doc["items"][&cached_svc] = json!(
-            serde_json::to_string(&json!({
-                "claudeAiOauth": {
-                    "accessToken": cached_tok,
-                    "refreshToken": "e2e-refresh-cached",
-                    "expiresAt": expired_ms(),
-                    "scopes": ["user:profile"],
-                    "subscriptionType": "pro"
-                }
-            }))
-            .unwrap()
-        );
-        fs::write(
-            &sb.cred_store_path,
-            serde_json::to_vec_pretty(&store_doc).unwrap(),
-        )
-        .unwrap();
-
-        // 1. `claudock usage --fresh` exits 0 with calm stderr notes for pasted, minted, and cachedtok.
-        let usage = sb.run(&["usage", "--fresh"], &env);
-        assert_eq!(
-            usage.status.code(),
-            Some(0),
-            "stderr={}",
-            String::from_utf8_lossy(&usage.stderr)
-        );
-        let usage_out = String::from_utf8(usage.stdout).unwrap();
-        let usage_err = String::from_utf8(usage.stderr).unwrap();
-        assert!(usage_out.contains("live\tMax 20×\t5-hour session\t25.00\t2031-03-04T05:06:07Z\n"));
-        assert!(
-            usage_out.contains("cachedtok\tPro\t5-hour session\t40.00\t2031-03-04T05:06:07Z\n")
-        );
-        assert!(usage_err.contains(
-            "claudock: pasted: inference token active (usable with claudock run); sign in to monitor subscription quota."
-        ));
-        assert!(usage_err.contains(
-            "claudock: minted: inference token active (usable with claudock run); sign in to monitor subscription quota."
-        ));
-        assert!(usage_err.contains(
-            "claudock: cachedtok: inference token active; sign in to refresh quota; showing reading from "
-        ));
-
-        // 2. `claudock usage --fresh --json` exits 0 and includes `"hasInferenceToken": true` on token-only rows.
-        let usage_json = sb.run(&["usage", "--fresh", "--json"], &env);
-        assert_eq!(usage_json.status.code(), Some(0));
-        let parsed: Value = serde_json::from_slice(&usage_json.stdout).unwrap();
-        let rows = parsed["profiles"].as_array().unwrap();
-        let find_row = |name: &str| {
-            rows.iter()
-                .find(|r| r["profile"] == name)
-                .unwrap_or_else(|| panic!("missing row {name}"))
-        };
-        assert_eq!(find_row("pasted")["hasInferenceToken"], true);
-        assert_eq!(find_row("pasted")["status"], "skipped");
-        assert_eq!(find_row("minted")["hasInferenceToken"], true);
-        assert_eq!(find_row("minted")["status"], "skipped");
-        assert_eq!(find_row("cachedtok")["hasInferenceToken"], true);
-        assert_eq!(find_row("cachedtok")["status"], "cached");
-        assert!(find_row("live").get("hasInferenceToken").is_none());
-
-        // 3. `claudock available --fresh` lists only `live` and emits calm notes for token-only profiles.
-        let avail = sb.run(&["available", "--fresh"], &env);
-        assert_eq!(avail.status.code(), Some(0));
-        let avail_out = String::from_utf8(avail.stdout).unwrap();
-        let avail_err = String::from_utf8(avail.stderr).unwrap();
-        assert_eq!(
-            avail_out,
-            concat!(
-                "PROFILE\tKIND\tPLAN\tLEFT\tTIGHTEST_LIMIT\tRESETS_UTC\n",
-                "live\tsubscription\tMax 20×\t75.00%\t5-hour session\t2031-03-04T05:06:07Z\n"
-            )
-        );
-        for who in ["pasted", "minted", "cachedtok"] {
-            assert!(
-                avail_err.contains(&format!(
-                    "claudock: {who}: not listed; inference token active (usable with claudock run), no live subscription quota to compare."
-                )),
-                "missing available note for {who}; stderr={avail_err}"
-            );
-        }
-
-        // 4. Expired inference token and account-mismatched token MUST still fail with exit 1!
-        let set_expired = sb.run_with_stdin(
-            &["profile", "set-token", "pasted", "--expires", "2020-01-01"],
-            &[],
-            Some(b"sk-ant-oat01-e2e_expired_tok_3\n"),
-        );
-        assert_eq!(set_expired.status.code(), Some(0));
-        // Break account identity match for `minted`.
-        fs::write(
-            Path::new(&minted_dir).join(".claude.json"),
-            serde_json::to_vec(&json!({
-                "oauthAccount": {
-                    "accountUuid": Uuid::new_v4().to_string().to_lowercase(),
-                    "organizationUuid": org_minted
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let broken = sb.run(&["usage", "--fresh"], &env);
-        assert_eq!(broken.status.code(), Some(1));
-        let broken_err = String::from_utf8(broken.stderr).unwrap();
-        assert!(broken_err.contains("claudock: pasted: Sign in to this Claude profile"));
-        assert!(broken_err.contains("claudock: minted: Access token expired."));
-        assert!(!broken_err.contains("claudock: pasted: inference token active"));
-        assert!(!broken_err.contains("claudock: minted: inference token active"));
-
-        let broken_json = sb.run(&["usage", "--fresh", "--json"], &env);
-        assert_eq!(broken_json.status.code(), Some(1));
-        let broken_parsed: Value = serde_json::from_slice(&broken_json.stdout).unwrap();
-        let broken_rows = broken_parsed["profiles"].as_array().unwrap();
-        let find_broken = |name: &str| broken_rows.iter().find(|r| r["profile"] == name).unwrap();
-        assert_eq!(find_broken("pasted")["status"], "failed");
-        assert!(find_broken("pasted").get("hasInferenceToken").is_none());
-        assert_eq!(find_broken("minted")["status"], "failed");
-        assert!(find_broken("minted").get("hasInferenceToken").is_none());
-    }
 }
 
 #[test]
@@ -1128,7 +847,7 @@ fn blackbox_profile_crud_all_six_kinds_shell_import_and_tombstones() {
 }
 
 #[test]
-fn blackbox_secrets_stdin_only_tokens_and_console_switch() {
+fn blackbox_secrets_stdin_only_and_console_switch() {
     let sb = CliSandbox::new();
     fs::set_permissions(sb.home.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -1153,10 +872,6 @@ fn blackbox_secrets_stdin_only_tokens_and_console_switch() {
     assert_eq!(bad2.status.code(), Some(2));
     assert!(!String::from_utf8_lossy(&bad2.stderr).contains(leaked_arg));
 
-    let bad3 = sb.run(&["profile", "set-token", "sub", "sk-ant-oat01-nope"], &[]);
-    assert_eq!(bad3.status.code(), Some(2));
-    assert!(!String::from_utf8_lossy(&bad3.stderr).contains("sk-ant-oat01-nope"));
-
     // set-key switches consoleLogin -> apiKey and prints retained Console sign-in notice.
     let new_key = "sk-ant-api03-switched_key_456";
     let sw = sb.run_with_stdin(
@@ -1168,38 +883,10 @@ fn blackbox_secrets_stdin_only_tokens_and_console_switch() {
     let sw_out = String::from_utf8(sw.stdout).unwrap();
     assert!(sw_out.contains("now uses it instead of its Console account sign-in"));
     assert!(!sw_out.contains(new_key));
-
-    // set-token -> profile tokens -> clear-token round-trip.
-    let tok = "sk-ant-oat01-e2e_inference_token_777";
-    let st = sb.run_with_stdin(
-        &["profile", "set-token", "sub", "--expires", "2031-12-31"],
-        &[],
-        Some(format!("export CLAUDE_CODE_OAUTH_TOKEN=\"{tok}\"\n").as_bytes()),
-    );
-    assert_eq!(st.status.code(), Some(0));
-    let st_out = String::from_utf8(st.stdout).unwrap();
-    assert!(st_out.contains("2031-12-31T00:00:00Z"));
-    assert!(!st_out.contains(tok));
-
-    let toks = sb.run(&["profile", "tokens"], &[]);
-    assert_eq!(toks.status.code(), Some(0));
-    let toks_out = String::from_utf8(toks.stdout).unwrap();
-    let toks_err = String::from_utf8(toks.stderr).unwrap();
-    assert!(toks_out.contains("sub\tpasted-unverified\t2031-12-31T00:00:00Z\n"));
-    assert!(toks_out.contains("org\tn/a\t-\n"));
-    assert!(toks_err.contains("require-token: off"));
-    assert!(!toks_out.contains(tok));
-
-    let clr = sb.run(&["profile", "clear-token", "sub"], &[]);
-    assert_eq!(clr.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&clr.stdout).contains("Deleted the inference token"));
-
-    let toks_after = sb.run(&["profile", "tokens"], &[]);
-    assert!(String::from_utf8_lossy(&toks_after.stdout).contains("sub\tnone\t-\n"));
 }
 
 #[test]
-fn blackbox_credit_usage_available_policy_and_shell_zsh_exec() {
+fn blackbox_credit_usage_available_and_shell_zsh_exec() {
     let sb = CliSandbox::new();
     fs::set_permissions(sb.home.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -1289,35 +976,6 @@ fn blackbox_credit_usage_available_policy_and_shell_zsh_exec() {
     let av_out = String::from_utf8(av.stdout).unwrap();
     assert!(av_out.contains("console1\tapi-key\tConsole API\t$187.42\tCredit\t-\n"));
     assert!(av_out.contains("vx1\tvertex\tVertex AI\t$50.00\tCredit\t-\n"));
-
-    // `require-token on|off|status` plist round-trip preserving unrelated keys.
-    let prefs_dir = sb.home.path().join("Library/Preferences");
-    fs::create_dir_all(&prefs_dir).unwrap();
-    let prefs_file = prefs_dir.join("io.github.claudeusage.ClaudeUsage.plist");
-    fs::write(
-        &prefs_file,
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>otherKey</key><string>keepMe</string></dict></plist>\n",
-    )
-    .unwrap();
-    assert_eq!(
-        String::from_utf8(sb.run(&["require-token", "status"], &[]).stdout).unwrap(),
-        "off\n"
-    );
-    assert_eq!(sb.run(&["require-token", "on"], &[]).status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8(sb.run(&["require-token", "status"], &[]).stdout).unwrap(),
-        "on\n"
-    );
-    assert!(fs::read_to_string(&prefs_file).unwrap().contains("keepMe"));
-    assert_eq!(
-        sb.run(&["require-token", "off"], &[]).status.code(),
-        Some(0)
-    );
-    assert_eq!(
-        String::from_utf8(sb.run(&["require-token", "status"], &[]).stdout).unwrap(),
-        "off\n"
-    );
-    assert!(fs::read_to_string(&prefs_file).unwrap().contains("keepMe"));
 
     // `shell enable|status|profile-names|disable` + real zsh execution sourcing init.zsh!
     assert_eq!(
@@ -1532,7 +1190,7 @@ fn profile_entry(sb: &CliSandbox, command: &str) -> Value {
 }
 
 #[test]
-fn blackbox_run_launch_bound_subscription_policy_and_codex() {
+fn blackbox_run_launch_bound_subscription_and_codex() {
     let sb = CliSandbox::new();
     let work = sb.home.path().join("workspace");
     fs::create_dir_all(&work).unwrap();
@@ -1634,34 +1292,7 @@ fn blackbox_run_launch_bound_subscription_policy_and_codex() {
     let rec_def = read_json_file(&record_file);
     assert!(rec_def["env"].get("CLAUDE_CONFIG_DIR").is_none());
 
-    // 3. `require-token` policy enforcement: missing, valid pasted, expired pasted, expired browser, account mismatch!
-    assert_eq!(sb.run(&["require-token", "on"], &[]).status.code(), Some(0));
-    let _ = fs::remove_file(&record_file);
-    let r_missing = sb.run_in_dir(&work, &["run", "alpha"], &hostile_env, None);
-    assert_eq!(r_missing.status.code(), Some(1));
-    assert!(!record_file.exists());
-    assert!(String::from_utf8_lossy(&r_missing.stderr).contains("requires one"));
-
-    // `setup-token` & `profile login` & `launch-bound ... login` bypass require-token!
-    let r_setup = sb.run_in_dir(
-        &work,
-        &["profile", "setup-token", "alpha"],
-        &hostile_env,
-        None,
-    );
-    assert_eq!(r_setup.status.code(), Some(0));
-    assert_eq!(read_json_file(&record_file)["argv"], json!(["setup-token"]));
-
-    let _ = fs::remove_file(&record_file);
-    let r_run_setup = sb.run_in_dir(
-        &work,
-        &["run", "alpha", "--", "setup-token"],
-        &hostile_env,
-        None,
-    );
-    assert_eq!(r_run_setup.status.code(), Some(0));
-    assert_eq!(read_json_file(&record_file)["argv"], json!(["setup-token"]));
-
+    // 3. `profile login`, `launch-bound` login & run, and mismatched service rejection.
     let _ = fs::remove_file(&record_file);
     let r_login = sb.run_in_dir(&work, &["profile", "login", "alpha"], &hostile_env, None);
     assert_eq!(r_login.status.code(), Some(0));
@@ -1700,14 +1331,7 @@ fn blackbox_run_launch_bound_subscription_policy_and_codex() {
     assert_eq!(r_bound_bad.status.code(), Some(2));
     assert!(!record_file.exists());
 
-    // Valid pasted token works with require-token ON and injects CLAUDE_CODE_OAUTH_TOKEN.
-    let valid_tok = "sk-ant-oat01-e2e_valid_inference_token_123";
-    let set_tok = sb.run_with_stdin(
-        &["profile", "set-token", "alpha", "--expires", "2099-01-01"],
-        &[],
-        Some(valid_tok.as_bytes()),
-    );
-    assert_eq!(set_tok.status.code(), Some(0));
+    // Valid `launch-bound ... run` launches with CLAUDE_CONFIG_DIR and clears CLAUDE_CODE_OAUTH_TOKEN.
     let _ = fs::remove_file(&record_file);
     let r_bound_run = sb.run_in_dir(
         &work,
@@ -1724,110 +1348,10 @@ fn blackbox_run_launch_bound_subscription_policy_and_codex() {
         None,
     );
     assert_eq!(r_bound_run.status.code(), Some(0));
-    let rec_tok = read_json_file(&record_file);
-    assert_eq!(rec_tok["env"]["CLAUDE_CODE_OAUTH_TOKEN"], valid_tok);
-    assert_eq!(rec_tok["argv"], json!(["-p", "bound"]));
-
-    // Expired pasted token is refused BOTH when require-token is ON and when OFF!
-    assert_eq!(
-        sb.run_with_stdin(
-            &["profile", "set-token", "alpha", "--expires", "2020-01-01"],
-            &[],
-            Some(valid_tok.as_bytes()),
-        )
-        .status
-        .code(),
-        Some(0)
-    );
-    let _ = fs::remove_file(&record_file);
-    let r_exp_on = sb.run_in_dir(&work, &["run", "alpha"], &hostile_env, None);
-    assert_eq!(r_exp_on.status.code(), Some(1));
-    assert!(!record_file.exists());
-    assert!(String::from_utf8_lossy(&r_exp_on.stderr).contains("requires one"));
-
-    assert_eq!(
-        sb.run(&["require-token", "off"], &[]).status.code(),
-        Some(0)
-    );
-    let r_exp_off = sb.run_in_dir(&work, &["run", "alpha"], &hostile_env, None);
-    assert_eq!(r_exp_off.status.code(), Some(1));
-    assert!(!record_file.exists());
-    assert!(String::from_utf8_lossy(&r_exp_off.stderr).contains("has expired"));
-
-    // Expired browser token: falls back when require-token OFF, refused when ON.
-    let acct_a = "11111111-1111-4111-8111-111111111111";
-    let org_a = "22222222-2222-4222-8222-222222222222";
-    let acct_b = "33333333-3333-4333-8333-333333333333";
-    fs::write(
-        Path::new(&alpha_dir).join(".claude.json"),
-        json!({"oauthAccount": {"accountUuid": acct_a, "organizationUuid": org_a}}).to_string(),
-    )
-    .unwrap();
-    let inf_svc = claudock_core::profile::namespaced_service(
-        "Claudock-inference-",
-        "claude-alpha",
-        &alpha_dir,
-    );
-    let expired_browser_payload = json!({
-        "version": 2,
-        "accessToken": "browser-tok-expired",
-        "expiresAt": 1_500_000_000.0,
-        "provenance": "browser",
-        "identity": {"accountUUID": acct_a, "organizationUUID": org_a},
-    })
-    .to_string();
-    fs::write(
-        &sb.cred_store_path,
-        serde_json::to_vec_pretty(
-            &json!({"version": 1, "items": {&inf_svc: expired_browser_payload}}),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    fs::set_permissions(&sb.cred_store_path, fs::Permissions::from_mode(0o600)).unwrap();
-
-    let _ = fs::remove_file(&record_file);
-    let r_br_off = sb.run_in_dir(&work, &["run", "alpha"], &hostile_env, None);
-    assert_eq!(r_br_off.status.code(), Some(0));
-    assert!(
-        read_json_file(&record_file)["env"]
-            .get("CLAUDE_CODE_OAUTH_TOKEN")
-            .is_none(),
-        "expired browser token falls back to profile login when require-token is off"
-    );
-
-    assert_eq!(sb.run(&["require-token", "on"], &[]).status.code(), Some(0));
-    let _ = fs::remove_file(&record_file);
-    let r_br_on = sb.run_in_dir(&work, &["run", "alpha"], &hostile_env, None);
-    assert_eq!(r_br_on.status.code(), Some(1));
-    assert!(!record_file.exists());
-
-    // Account mismatch: token bound to acct_b while .claude.json has acct_a.
-    let mismatch_payload = json!({
-        "version": 2,
-        "accessToken": "browser-tok-other",
-        "expiresAt": 4_100_000_000.0,
-        "provenance": "browser",
-        "identity": {"accountUUID": acct_b, "organizationUUID": org_a},
-    })
-    .to_string();
-    fs::write(
-        &sb.cred_store_path,
-        serde_json::to_vec_pretty(&json!({"version": 1, "items": {&inf_svc: mismatch_payload}}))
-            .unwrap(),
-    )
-    .unwrap();
-    let r_mm_on = sb.run_in_dir(&work, &["run", "alpha"], &hostile_env, None);
-    assert_eq!(r_mm_on.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&r_mm_on.stderr).contains("requires one"));
-
-    assert_eq!(
-        sb.run(&["require-token", "off"], &[]).status.code(),
-        Some(0)
-    );
-    let r_mm_off = sb.run_in_dir(&work, &["run", "alpha"], &hostile_env, None);
-    assert_eq!(r_mm_off.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&r_mm_off.stderr).contains("belongs to a different account"));
+    let rec_bound = read_json_file(&record_file);
+    assert_eq!(rec_bound["env"]["CLAUDE_CONFIG_DIR"], alpha_dir);
+    assert!(rec_bound["env"].get("CLAUDE_CODE_OAUTH_TOKEN").is_none());
+    assert_eq!(rec_bound["argv"], json!(["-p", "bound"]));
 
     // 4. Codex launch sets CODEX_HOME and forwards literal args to fake `codex`.
     let codex_reg: Value =

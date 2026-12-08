@@ -1,169 +1,47 @@
 use crate::profile::{Profile, ProfileAuthKind};
 #[cfg(target_os = "macos")]
 use crate::secrets::uses_file_credential_store;
-use crate::secrets::{MintTokenError, MintTokenStore};
-use chrono::{DateTime, Utc};
-use fs2::FileExt;
 use std::collections::HashSet;
 use std::env;
 use std::ffi::CString;
-use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::thread;
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
-use uuid::Uuid;
 
 pub const PREFERENCES_DOMAIN: &str = "io.github.claudeusage.ClaudeUsage";
-pub const REQUIRE_INFERENCE_TOKEN_KEY: &str = "requireInferenceToken";
 pub const CLAUDE_EXECUTABLE_KEY: &str = "claudeExecutable";
 const MAXIMUM_PLIST_BYTES: u64 = 1_048_576;
-const POLICY_LOCK_WAIT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchCredential {
-    ConsoleAPIKey,
+    ProfileLogin,
+    ApiKey,
     ConsoleLogin,
     EndpointKey,
     Vertex,
     Codex,
-    InferenceToken(String),
-    ProfileLogin,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InferenceTokenPolicyError {
-    TokenRequired(String),
-    PreferenceNotSaved,
-    PreferenceUnreadable,
-    MintToken(MintTokenError),
-}
-
-impl InferenceTokenPolicyError {
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::TokenRequired(_) => "token_required",
-            Self::PreferenceNotSaved => "preference_not_saved",
-            Self::PreferenceUnreadable => "preference_unreadable",
-            Self::MintToken(err) => err.code(),
-        }
-    }
-}
-
-impl fmt::Display for InferenceTokenPolicyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TokenRequired(name) => write!(
-                f,
-                "{name} has no valid inference token and Claudock requires one. Create one with 'claudock profile setup-token {name}', then 'pbpaste | claudock profile set-token {name}'."
-            ),
-            Self::PreferenceNotSaved => {
-                f.write_str("Claudock could not save the inference token requirement. Try again.")
-            }
-            Self::PreferenceUnreadable => {
-                f.write_str("Claudock could not read the inference token requirement. Try again.")
-            }
-            Self::MintToken(err) => fmt::Display::fmt(err, f),
-        }
-    }
-}
-
-impl std::error::Error for InferenceTokenPolicyError {}
-
-pub struct InferenceTokenPolicy;
-
-impl InferenceTokenPolicy {
-    pub fn preference_file(home: impl AsRef<Path>) -> PathBuf {
-        home.as_ref()
-            .join("Library/Preferences")
-            .join(format!("{PREFERENCES_DOMAIN}.plist"))
-    }
-
-    pub fn is_required(home: impl AsRef<Path>) -> Result<bool, InferenceTokenPolicyError> {
-        let home = home.as_ref();
-        #[cfg(target_os = "macos")]
-        if should_use_macos_defaults(home) {
-            return macos_defaults_read_bool(REQUIRE_INFERENCE_TOKEN_KEY);
-        }
-        file_read_bool(home, REQUIRE_INFERENCE_TOKEN_KEY)
-    }
-
-    pub fn set_required(
-        required: bool,
-        home: impl AsRef<Path>,
-    ) -> Result<(), InferenceTokenPolicyError> {
-        let home = home.as_ref();
-        #[cfg(target_os = "macos")]
-        if should_use_macos_defaults(home) {
-            return macos_defaults_write_bool(REQUIRE_INFERENCE_TOKEN_KEY, required);
-        }
-        file_write_bool(home, REQUIRE_INFERENCE_TOKEN_KEY, required)
-    }
-
-    /// Chooses the credential for a launch, matching `InferenceTokenPolicy.launchCredential`.
-    pub fn launch_credential(
-        profile: &Profile,
-        claude_arguments: &[String],
-        sign_in: bool,
-        home: impl AsRef<Path>,
-        now: DateTime<Utc>,
-    ) -> Result<LaunchCredential, InferenceTokenPolicyError> {
-        let require_token = Self::is_required(home.as_ref())?;
-        Self::launch_credential_with(profile, claude_arguments, sign_in, require_token, |p| {
-            MintTokenStore::read_for_launch(p, home.as_ref(), now)
-        })
-    }
-
-    pub fn launch_credential_with_policy(
-        profile: &Profile,
-        claude_arguments: &[String],
-        sign_in: bool,
-        require_token: bool,
-        home: impl AsRef<Path>,
-        now: DateTime<Utc>,
-    ) -> Result<LaunchCredential, InferenceTokenPolicyError> {
-        Self::launch_credential_with(profile, claude_arguments, sign_in, require_token, |p| {
-            MintTokenStore::read_for_launch(p, home.as_ref(), now)
-        })
-    }
-
-    pub fn launch_credential_with<F>(
-        profile: &Profile,
-        claude_arguments: &[String],
-        sign_in: bool,
-        require_token: bool,
-        read_launch_token: F,
-    ) -> Result<LaunchCredential, InferenceTokenPolicyError>
-    where
-        F: FnOnce(&Profile) -> Result<Option<String>, MintTokenError>,
-    {
+impl LaunchCredential {
+    /// Chooses the credential strategy for launching `profile`.
+    /// Sign-in flows always run directly against the profile's own Claude Code login.
+    pub fn for_profile(profile: &Profile, sign_in: bool) -> Self {
         if sign_in {
-            return Ok(LaunchCredential::ProfileLogin);
+            return Self::ProfileLogin;
         }
         match profile.auth_kind {
-            ProfileAuthKind::Vertex => return Ok(LaunchCredential::Vertex),
-            ProfileAuthKind::Endpoint => return Ok(LaunchCredential::EndpointKey),
-            ProfileAuthKind::ApiKey => return Ok(LaunchCredential::ConsoleAPIKey),
-            ProfileAuthKind::ConsoleLogin => return Ok(LaunchCredential::ConsoleLogin),
-            ProfileAuthKind::Codex => return Ok(LaunchCredential::Codex),
-            ProfileAuthKind::Subscription => {}
-        }
-        if claude_arguments.first().map(String::as_str) == Some("setup-token") {
-            return Ok(LaunchCredential::ProfileLogin);
-        }
-        if !require_token {
-            return match read_launch_token(profile) {
-                Ok(Some(token)) => Ok(LaunchCredential::InferenceToken(token)),
-                Ok(None) => Ok(LaunchCredential::ProfileLogin),
-                Err(err) => Err(InferenceTokenPolicyError::MintToken(err)),
-            };
-        }
-        match read_launch_token(profile) {
-            Ok(Some(token)) => Ok(LaunchCredential::InferenceToken(token)),
-            _ => Err(InferenceTokenPolicyError::TokenRequired(profile.name())),
+            ProfileAuthKind::Subscription => Self::ProfileLogin,
+            ProfileAuthKind::ApiKey => Self::ApiKey,
+            ProfileAuthKind::ConsoleLogin => Self::ConsoleLogin,
+            ProfileAuthKind::Endpoint => Self::EndpointKey,
+            ProfileAuthKind::Vertex => Self::Vertex,
+            ProfileAuthKind::Codex => Self::Codex,
         }
     }
 }
@@ -171,6 +49,12 @@ impl InferenceTokenPolicy {
 pub struct ClaudeExecutable;
 
 impl ClaudeExecutable {
+    pub fn preference_file(home: impl AsRef<Path>) -> PathBuf {
+        home.as_ref()
+            .join("Library/Preferences")
+            .join(format!("{PREFERENCES_DOMAIN}.plist"))
+    }
+
     pub fn find(
         path_env: Option<&str>,
         custom_path: Option<&str>,
@@ -334,54 +218,6 @@ fn run_defaults(args: &[&str]) -> Result<(Vec<u8>, Vec<u8>, bool), ()> {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_defaults_read_bool(key: &str) -> Result<bool, InferenceTokenPolicyError> {
-    let (out, diag, ok) = run_defaults(&["read", PREFERENCES_DOMAIN, key])
-        .map_err(|_| InferenceTokenPolicyError::PreferenceUnreadable)?;
-    if !ok {
-        let stderr = String::from_utf8_lossy(&diag);
-        if stderr.contains("does not exist") {
-            return Ok(false);
-        }
-        return Err(InferenceTokenPolicyError::PreferenceUnreadable);
-    }
-    match String::from_utf8_lossy(&out).trim() {
-        "1" | "true" | "YES" => Ok(true),
-        "0" | "false" | "NO" => Ok(false),
-        _ => Err(InferenceTokenPolicyError::PreferenceUnreadable),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_defaults_write_bool(key: &str, required: bool) -> Result<(), InferenceTokenPolicyError> {
-    if required {
-        let (_, _, ok) = run_defaults(&["write", PREFERENCES_DOMAIN, key, "-bool", "true"])
-            .map_err(|_| InferenceTokenPolicyError::PreferenceNotSaved)?;
-        if !ok {
-            return Err(InferenceTokenPolicyError::PreferenceNotSaved);
-        }
-    } else {
-        let (_, diag, exists) = run_defaults(&["read", PREFERENCES_DOMAIN, key])
-            .map_err(|_| InferenceTokenPolicyError::PreferenceNotSaved)?;
-        if !exists && !String::from_utf8_lossy(&diag).contains("does not exist") {
-            return Err(InferenceTokenPolicyError::PreferenceNotSaved);
-        }
-        if exists {
-            let (_, _, ok) = run_defaults(&["delete", PREFERENCES_DOMAIN, key])
-                .map_err(|_| InferenceTokenPolicyError::PreferenceNotSaved)?;
-            if !ok {
-                return Err(InferenceTokenPolicyError::PreferenceNotSaved);
-            }
-        }
-    }
-    let readback =
-        macos_defaults_read_bool(key).map_err(|_| InferenceTokenPolicyError::PreferenceNotSaved)?;
-    if readback != required {
-        return Err(InferenceTokenPolicyError::PreferenceNotSaved);
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
 fn macos_defaults_read_string(key: &str) -> Option<String> {
     let (out, _, ok) = run_defaults(&["read", PREFERENCES_DOMAIN, key]).ok()?;
     if !ok {
@@ -393,7 +229,7 @@ fn macos_defaults_read_string(key: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Isolated XML plist file backend (Linux, tests, non-real HOME)
+// Isolated XML plist file reader (Linux, tests, non-real HOME)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -402,207 +238,45 @@ struct PlistPair {
     raw_value: String,
 }
 
-fn read_plist_file(path: &Path) -> Result<Option<Vec<u8>>, InferenceTokenPolicyError> {
-    let file = match OpenOptions::new()
+fn read_plist_file(path: &Path) -> Option<Vec<u8>> {
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
-    {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(InferenceTokenPolicyError::PreferenceUnreadable),
-    };
-    let meta = file
-        .metadata()
-        .map_err(|_| InferenceTokenPolicyError::PreferenceUnreadable)?;
+        .ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file()
         || meta.nlink() != 1
         || meta.uid() != unsafe { libc::geteuid() }
         || meta.len() > MAXIMUM_PLIST_BYTES
     {
-        return Err(InferenceTokenPolicyError::PreferenceUnreadable);
+        return None;
     }
     let mut data = Vec::with_capacity((meta.len() as usize).min(4096));
     file.take(MAXIMUM_PLIST_BYTES + 1)
         .read_to_end(&mut data)
-        .map_err(|_| InferenceTokenPolicyError::PreferenceUnreadable)?;
+        .ok()?;
     if data.len() as u64 > MAXIMUM_PLIST_BYTES {
-        return Err(InferenceTokenPolicyError::PreferenceUnreadable);
+        return None;
     }
-    Ok(Some(data))
-}
-
-fn file_read_bool(home: &Path, key: &str) -> Result<bool, InferenceTokenPolicyError> {
-    let path = InferenceTokenPolicy::preference_file(home);
-    let Some(data) = read_plist_file(&path)? else {
-        return Ok(false);
-    };
-    let pairs = parse_plist_xml(&data)?;
-    bool_in_pairs(&pairs, key)
+    Some(data)
 }
 
 fn file_read_string(home: &Path, key: &str) -> Option<String> {
-    let path = InferenceTokenPolicy::preference_file(home);
-    let data = read_plist_file(&path).ok()??;
-    let pairs = parse_plist_xml(&data).ok()?;
+    let path = ClaudeExecutable::preference_file(home);
+    let data = read_plist_file(&path)?;
+    let pairs = parse_plist_xml(&data)?;
     let pair = pairs.into_iter().find(|p| p.key == key)?;
     let trimmed = pair.raw_value.trim();
     let inner = trimmed
         .strip_prefix("<string>")?
         .strip_suffix("</string>")?;
-    let val = xml_unescape(inner).ok()?;
+    let val = xml_unescape(inner)?;
     (!val.is_empty()).then_some(val)
 }
 
-fn file_write_bool(
-    home: &Path,
-    key: &str,
-    required: bool,
-) -> Result<(), InferenceTokenPolicyError> {
-    let path = InferenceTokenPolicy::preference_file(home);
-    let dir = path
-        .parent()
-        .ok_or(InferenceTokenPolicyError::PreferenceNotSaved)?;
-    fs::create_dir_all(dir).map_err(|_| InferenceTokenPolicyError::PreferenceNotSaved)?;
-
-    let lock_path = dir.join(".claudock-require-token-lock");
-    let lock = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&lock_path)
-        .map_err(|_| InferenceTokenPolicyError::PreferenceNotSaved)?;
-    let meta = lock
-        .metadata()
-        .map_err(|_| InferenceTokenPolicyError::PreferenceNotSaved)?;
-    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != unsafe { libc::geteuid() } {
-        return Err(InferenceTokenPolicyError::PreferenceNotSaved);
-    }
-    let _ = lock.set_permissions(fs::Permissions::from_mode(0o600));
-
-    let deadline = Instant::now() + POLICY_LOCK_WAIT;
-    loop {
-        match FileExt::try_lock_exclusive(&lock) {
-            Ok(()) => break,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    return Err(InferenceTokenPolicyError::PreferenceNotSaved);
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => return Err(InferenceTokenPolicyError::PreferenceNotSaved),
-        }
-    }
-
-    let outcome = (|| -> Result<(), InferenceTokenPolicyError> {
-        let mut pairs = match read_plist_file(&path)
-            .map_err(|_| InferenceTokenPolicyError::PreferenceNotSaved)?
-        {
-            Some(data) => {
-                parse_plist_xml(&data).map_err(|_| InferenceTokenPolicyError::PreferenceNotSaved)?
-            }
-            None => Vec::new(),
-        };
-        // Reject corrupted value type for the target key before overwriting.
-        bool_in_pairs(&pairs, key).map_err(|_| InferenceTokenPolicyError::PreferenceNotSaved)?;
-
-        pairs.retain(|p| p.key != key);
-        if required {
-            pairs.push(PlistPair {
-                key: key.to_owned(),
-                raw_value: "<true/>".to_owned(),
-            });
-        }
-        let rendered = render_plist_xml(&pairs);
-        if rendered.len() as u64 > MAXIMUM_PLIST_BYTES {
-            return Err(InferenceTokenPolicyError::PreferenceNotSaved);
-        }
-
-        let tmp = dir.join(format!(".claudock-policy-{}.tmp", Uuid::new_v4()));
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&tmp)
-            .map_err(|_| InferenceTokenPolicyError::PreferenceNotSaved)?;
-        let write_ok = (|| -> std::io::Result<()> {
-            file.write_all(rendered.as_bytes())?;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        drop(file);
-        if write_ok.is_err() {
-            let _ = fs::remove_file(&tmp);
-            return Err(InferenceTokenPolicyError::PreferenceNotSaved);
-        }
-        if fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&tmp);
-            return Err(InferenceTokenPolicyError::PreferenceNotSaved);
-        }
-        if let Ok(dir_fd) = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-            .open(dir)
-        {
-            let _ = dir_fd.sync_all();
-        }
-        let readback =
-            file_read_bool(home, key).map_err(|_| InferenceTokenPolicyError::PreferenceNotSaved)?;
-        if readback != required {
-            return Err(InferenceTokenPolicyError::PreferenceNotSaved);
-        }
-        Ok(())
-    })();
-
-    let _ = FileExt::unlock(&lock);
-    outcome
-}
-
-fn bool_in_pairs(pairs: &[PlistPair], key: &str) -> Result<bool, InferenceTokenPolicyError> {
-    for pair in pairs {
-        if pair.key != key {
-            continue;
-        }
-        let trimmed = pair.raw_value.trim();
-        if trimmed == "<true/>" || trimmed == "<true></true>" || trimmed == "<true />" {
-            return Ok(true);
-        }
-        if trimmed == "<false/>" || trimmed == "<false></false>" || trimmed == "<false />" {
-            return Ok(false);
-        }
-        if let Some(inner) = trimmed
-            .strip_prefix("<integer>")
-            .and_then(|s| s.strip_suffix("</integer>"))
-            && let Ok(val) = inner.trim().parse::<i64>()
-        {
-            return Ok(val != 0);
-        }
-        return Err(InferenceTokenPolicyError::PreferenceUnreadable);
-    }
-    Ok(false)
-}
-
-fn render_plist_xml(pairs: &[PlistPair]) -> String {
-    let mut out = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n",
-    );
-    for pair in pairs {
-        out.push_str("<key>");
-        out.push_str(&xml_escape(&pair.key));
-        out.push_str("</key>");
-        out.push_str(&pair.raw_value);
-    }
-    out.push_str("\n</dict></plist>\n");
-    out
-}
-
-fn parse_plist_xml(data: &[u8]) -> Result<Vec<PlistPair>, InferenceTokenPolicyError> {
-    let text =
-        std::str::from_utf8(data).map_err(|_| InferenceTokenPolicyError::PreferenceUnreadable)?;
+fn parse_plist_xml(data: &[u8]) -> Option<Vec<PlistPair>> {
+    let text = std::str::from_utf8(data).ok()?;
     let mut cur = XmlCursor { s: text, pos: 0 };
     cur.skip_prolog()?;
     cur.expect_open_tag("plist")?;
@@ -612,9 +286,9 @@ fn parse_plist_xml(data: &[u8]) -> Result<Vec<PlistPair>, InferenceTokenPolicyEr
         cur.expect_close_tag("plist")?;
         cur.skip_ws_and_comments()?;
         if !cur.is_eof() {
-            return Err(InferenceTokenPolicyError::PreferenceUnreadable);
+            return None;
         }
-        return Ok(Vec::new());
+        return Some(Vec::new());
     }
     cur.expect_open_tag("dict")?;
     let mut pairs = Vec::new();
@@ -626,7 +300,7 @@ fn parse_plist_xml(data: &[u8]) -> Result<Vec<PlistPair>, InferenceTokenPolicyEr
         }
         let key = cur.read_key_element()?;
         if !seen.insert(key.clone()) {
-            return Err(InferenceTokenPolicyError::PreferenceUnreadable);
+            return None;
         }
         cur.skip_ws_and_comments()?;
         let raw_value = cur.read_any_element(0)?;
@@ -636,9 +310,9 @@ fn parse_plist_xml(data: &[u8]) -> Result<Vec<PlistPair>, InferenceTokenPolicyEr
     cur.expect_close_tag("plist")?;
     cur.skip_ws_and_comments()?;
     if !cur.is_eof() {
-        return Err(InferenceTokenPolicyError::PreferenceUnreadable);
+        return None;
     }
-    Ok(pairs)
+    Some(pairs)
 }
 
 struct XmlCursor<'a> {
@@ -661,50 +335,41 @@ impl<'a> XmlCursor<'a> {
         self.pos = self.s.len() - trimmed.len();
     }
 
-    fn skip_ws_and_comments(&mut self) -> Result<(), InferenceTokenPolicyError> {
+    fn skip_ws_and_comments(&mut self) -> Option<()> {
         loop {
             self.skip_ws();
             if self.rest().starts_with("<!--") {
-                let end = self
-                    .rest()
-                    .find("-->")
-                    .ok_or(InferenceTokenPolicyError::PreferenceUnreadable)?;
+                let end = self.rest().find("-->")?;
                 self.pos += end + 3;
             } else {
                 break;
             }
         }
-        Ok(())
+        Some(())
     }
 
-    fn skip_prolog(&mut self) -> Result<(), InferenceTokenPolicyError> {
+    fn skip_prolog(&mut self) -> Option<()> {
         if self.rest().starts_with('\u{FEFF}') {
             self.pos += '\u{FEFF}'.len_utf8();
         }
         loop {
             self.skip_ws_and_comments()?;
             if self.rest().starts_with("<?") {
-                let end = self
-                    .rest()
-                    .find("?>")
-                    .ok_or(InferenceTokenPolicyError::PreferenceUnreadable)?;
+                let end = self.rest().find("?>")?;
                 self.pos += end + 2;
             } else if self.rest().starts_with("<!DOCTYPE") {
-                let end = self
-                    .rest()
-                    .find('>')
-                    .ok_or(InferenceTokenPolicyError::PreferenceUnreadable)?;
+                let end = self.rest().find('>')?;
                 self.pos += end + 1;
             } else {
                 break;
             }
         }
-        Ok(())
+        Some(())
     }
 
     fn consume_self_closing(&mut self, tag: &str) -> bool {
         let saved = self.pos;
-        if let Ok((name, self_closing)) = self.parse_start_tag()
+        if let Some((name, self_closing)) = self.parse_start_tag()
             && name == tag
             && self_closing
         {
@@ -714,47 +379,40 @@ impl<'a> XmlCursor<'a> {
         false
     }
 
-    fn expect_open_tag(&mut self, expected: &str) -> Result<(), InferenceTokenPolicyError> {
+    fn expect_open_tag(&mut self, expected: &str) -> Option<()> {
         let (name, self_closing) = self.parse_start_tag()?;
-        if name == expected && !self_closing {
-            Ok(())
-        } else {
-            Err(InferenceTokenPolicyError::PreferenceUnreadable)
-        }
+        (name == expected && !self_closing).then_some(())
     }
 
     fn consume_close_tag(&mut self, expected: &str) -> bool {
         let saved = self.pos;
-        if self.expect_close_tag(expected).is_ok() {
+        if self.expect_close_tag(expected).is_some() {
             return true;
         }
         self.pos = saved;
         false
     }
 
-    fn expect_close_tag(&mut self, expected: &str) -> Result<(), InferenceTokenPolicyError> {
+    fn expect_close_tag(&mut self, expected: &str) -> Option<()> {
         if !self.rest().starts_with("</") {
-            return Err(InferenceTokenPolicyError::PreferenceUnreadable);
+            return None;
         }
-        let end = self
-            .rest()
-            .find('>')
-            .ok_or(InferenceTokenPolicyError::PreferenceUnreadable)?;
+        let end = self.rest().find('>')?;
         let inner = self.rest()[2..end].trim();
         if inner != expected {
-            return Err(InferenceTokenPolicyError::PreferenceUnreadable);
+            return None;
         }
         self.pos += end + 1;
-        Ok(())
+        Some(())
     }
 
-    fn parse_start_tag(&mut self) -> Result<(&'a str, bool), InferenceTokenPolicyError> {
+    fn parse_start_tag(&mut self) -> Option<(&'a str, bool)> {
         if !self.rest().starts_with('<')
             || self.rest().starts_with("</")
             || self.rest().starts_with("<!")
             || self.rest().starts_with("<?")
         {
-            return Err(InferenceTokenPolicyError::PreferenceUnreadable);
+            return None;
         }
         let bytes = self.rest().as_bytes();
         let mut i = 1;
@@ -773,7 +431,7 @@ impl<'a> XmlCursor<'a> {
             i += 1;
         }
         if i >= bytes.len() || bytes[i] != b'>' {
-            return Err(InferenceTokenPolicyError::PreferenceUnreadable);
+            return None;
         }
         let inside = &self.rest()[1..i];
         let (body, self_closing) = match inside.strip_suffix('/') {
@@ -786,85 +444,59 @@ impl<'a> XmlCursor<'a> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
         {
-            return Err(InferenceTokenPolicyError::PreferenceUnreadable);
+            return None;
         }
         self.pos += i + 1;
-        Ok((name, self_closing))
+        Some((name, self_closing))
     }
 
-    fn read_key_element(&mut self) -> Result<String, InferenceTokenPolicyError> {
+    fn read_key_element(&mut self) -> Option<String> {
         self.expect_open_tag("key")?;
-        let close = self
-            .rest()
-            .find("</key>")
-            .ok_or(InferenceTokenPolicyError::PreferenceUnreadable)?;
+        let close = self.rest().find("</key>")?;
         let raw = &self.rest()[..close];
         if raw.contains('<') {
-            return Err(InferenceTokenPolicyError::PreferenceUnreadable);
+            return None;
         }
         self.pos += close + "</key>".len();
         xml_unescape(raw)
     }
 
-    fn read_any_element(&mut self, depth: usize) -> Result<String, InferenceTokenPolicyError> {
+    fn read_any_element(&mut self, depth: usize) -> Option<String> {
         if depth > 64 {
-            return Err(InferenceTokenPolicyError::PreferenceUnreadable);
+            return None;
         }
         let start = self.pos;
         let (name, self_closing) = self.parse_start_tag()?;
         if self_closing {
-            return Ok(self.s[start..self.pos].to_owned());
+            return Some(self.s[start..self.pos].to_owned());
         }
         loop {
             if self.is_eof() {
-                return Err(InferenceTokenPolicyError::PreferenceUnreadable);
+                return None;
             }
             if self.rest().starts_with("</") {
                 self.expect_close_tag(name)?;
-                return Ok(self.s[start..self.pos].to_owned());
+                return Some(self.s[start..self.pos].to_owned());
             } else if self.rest().starts_with("<!--") {
-                let end = self
-                    .rest()
-                    .find("-->")
-                    .ok_or(InferenceTokenPolicyError::PreferenceUnreadable)?;
+                let end = self.rest().find("-->")?;
                 self.pos += end + 3;
             } else if self.rest().starts_with('<') {
                 let _ = self.read_any_element(depth + 1)?;
             } else {
-                let next_lt = self
-                    .rest()
-                    .find('<')
-                    .ok_or(InferenceTokenPolicyError::PreferenceUnreadable)?;
+                let next_lt = self.rest().find('<')?;
                 self.pos += next_lt;
             }
         }
     }
 }
 
-fn xml_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn xml_unescape(input: &str) -> Result<String, InferenceTokenPolicyError> {
+fn xml_unescape(input: &str) -> Option<String> {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(idx) = rest.find('&') {
         out.push_str(&rest[..idx]);
         rest = &rest[idx + 1..];
-        let semi = rest
-            .find(';')
-            .ok_or(InferenceTokenPolicyError::PreferenceUnreadable)?;
+        let semi = rest.find(';')?;
         let entity = &rest[..semi];
         rest = &rest[semi + 1..];
         match entity {
@@ -874,67 +506,24 @@ fn xml_unescape(input: &str) -> Result<String, InferenceTokenPolicyError> {
             "quot" => out.push('"'),
             "apos" => out.push('\''),
             num if num.starts_with("#x") || num.starts_with("#X") => {
-                let code = u32::from_str_radix(&num[2..], 16)
-                    .map_err(|_| InferenceTokenPolicyError::PreferenceUnreadable)?;
-                let ch =
-                    char::from_u32(code).ok_or(InferenceTokenPolicyError::PreferenceUnreadable)?;
-                out.push(ch);
+                let code = u32::from_str_radix(&num[2..], 16).ok()?;
+                out.push(char::from_u32(code)?);
             }
             num if num.starts_with('#') => {
-                let code = num[1..]
-                    .parse::<u32>()
-                    .map_err(|_| InferenceTokenPolicyError::PreferenceUnreadable)?;
-                let ch =
-                    char::from_u32(code).ok_or(InferenceTokenPolicyError::PreferenceUnreadable)?;
-                out.push(ch);
+                let code = num[1..].parse::<u32>().ok()?;
+                out.push(char::from_u32(code)?);
             }
-            _ => return Err(InferenceTokenPolicyError::PreferenceUnreadable),
+            _ => return None,
         }
     }
     out.push_str(rest);
-    Ok(out)
+    Some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn plist_policy_round_trip_preserves_unrelated_keys() {
-        let dir = tempfile::tempdir().unwrap();
-        let prefs = InferenceTokenPolicy::preference_file(dir.path());
-        fs::create_dir_all(prefs.parent().unwrap()).unwrap();
-        let initial = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>claudeExecutable</key>
-  <string>/opt/custom/bin/claude</string>
-  <key>nested</key>
-  <dict><key>flag</key><integer>42</integer></dict>
-</dict>
-</plist>
-"#;
-        fs::write(&prefs, initial).unwrap();
-        fs::set_permissions(&prefs, fs::Permissions::from_mode(0o600)).unwrap();
-
-        assert!(!InferenceTokenPolicy::is_required(dir.path()).unwrap());
-        InferenceTokenPolicy::set_required(true, dir.path()).unwrap();
-        assert!(InferenceTokenPolicy::is_required(dir.path()).unwrap());
-        assert_eq!(
-            file_read_string(dir.path(), CLAUDE_EXECUTABLE_KEY).as_deref(),
-            Some("/opt/custom/bin/claude")
-        );
-        let text = fs::read_to_string(&prefs).unwrap();
-        assert!(text.contains("<key>nested</key>"));
-        assert!(text.contains("<integer>42</integer>"));
-
-        InferenceTokenPolicy::set_required(false, dir.path()).unwrap();
-        assert!(!InferenceTokenPolicy::is_required(dir.path()).unwrap());
-        let text_off = fs::read_to_string(&prefs).unwrap();
-        assert!(!text_off.contains(REQUIRE_INFERENCE_TOKEN_KEY));
-        assert!(text_off.contains("<key>claudeExecutable</key>"));
-    }
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn claude_executable_finds_custom_standard_and_path() {
@@ -961,12 +550,12 @@ mod tests {
         assert_eq!(found_custom.as_deref(), Some(custom.to_str().unwrap()));
 
         // Configured preference key in plist also takes precedence over ~/.local/bin/claude.
-        let prefs = InferenceTokenPolicy::preference_file(dir.path());
+        let prefs = ClaudeExecutable::preference_file(dir.path());
         fs::create_dir_all(prefs.parent().unwrap()).unwrap();
         fs::write(
             &prefs,
             format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>claudeExecutable</key><string>{}</string></dict></plist>\n",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>nested</key><dict><key>flag</key><integer>42</integer></dict><key>claudeExecutable</key><string>{}</string></dict></plist>\n",
                 custom.display()
             ),
         )
@@ -976,13 +565,16 @@ mod tests {
     }
 
     #[test]
-    fn launch_credential_matches_swift_policy_and_auth_kinds() {
+    fn launch_credential_maps_all_auth_kinds_and_sign_in() {
         let mut sub = Profile::new("claude-alpha", "/synthetic/alpha");
         sub.managed = true;
 
-        // Non-subscription kinds always map to their own credential without consulting mint.
         for (kind, expected) in [
-            (ProfileAuthKind::ApiKey, LaunchCredential::ConsoleAPIKey),
+            (
+                ProfileAuthKind::Subscription,
+                LaunchCredential::ProfileLogin,
+            ),
+            (ProfileAuthKind::ApiKey, LaunchCredential::ApiKey),
             (
                 ProfileAuthKind::ConsoleLogin,
                 LaunchCredential::ConsoleLogin,
@@ -993,85 +585,11 @@ mod tests {
         ] {
             let mut p = sub.clone();
             p.auth_kind = kind;
-            for req in [false, true] {
-                let got = InferenceTokenPolicy::launch_credential_with(&p, &[], false, req, |_| {
-                    panic!("must not read mint token for {kind:?}")
-                })
-                .unwrap();
-                assert_eq!(got, expected);
-            }
-        }
-
-        // Sign-in and first-arg `setup-token` always use ProfileLogin.
-        for req in [false, true] {
+            assert_eq!(LaunchCredential::for_profile(&p, false), expected);
             assert_eq!(
-                InferenceTokenPolicy::launch_credential_with(&sub, &[], true, req, |_| {
-                    Err(MintTokenError::KeychainUnavailable)
-                })
-                .unwrap(),
-                LaunchCredential::ProfileLogin
-            );
-            assert_eq!(
-                InferenceTokenPolicy::launch_credential_with(
-                    &sub,
-                    &["setup-token".to_owned()],
-                    false,
-                    req,
-                    |_| Err(MintTokenError::TokenExpired),
-                )
-                .unwrap(),
+                LaunchCredential::for_profile(&p, true),
                 LaunchCredential::ProfileLogin
             );
         }
-
-        // Require-token OFF: None falls back to ProfileLogin; errors propagate as MintToken(err).
-        assert_eq!(
-            InferenceTokenPolicy::launch_credential_with(&sub, &[], false, false, |_| Ok(None))
-                .unwrap(),
-            LaunchCredential::ProfileLogin
-        );
-        assert_eq!(
-            InferenceTokenPolicy::launch_credential_with(&sub, &[], false, false, |_| {
-                Ok(Some("tok-1".to_owned()))
-            })
-            .unwrap(),
-            LaunchCredential::InferenceToken("tok-1".to_owned())
-        );
-        assert_eq!(
-            InferenceTokenPolicy::launch_credential_with(&sub, &[], false, false, |_| {
-                Err(MintTokenError::TokenExpired)
-            }),
-            Err(InferenceTokenPolicyError::MintToken(
-                MintTokenError::TokenExpired
-            ))
-        );
-        assert_eq!(
-            InferenceTokenPolicy::launch_credential_with(&sub, &[], false, false, |_| {
-                Err(MintTokenError::AccountMismatch)
-            }),
-            Err(InferenceTokenPolicyError::MintToken(
-                MintTokenError::AccountMismatch
-            ))
-        );
-
-        // Require-token ON: missing or any error returns TokenRequired(name).
-        for outcome in [
-            Ok(None),
-            Err(MintTokenError::TokenExpired),
-            Err(MintTokenError::AccountMismatch),
-            Err(MintTokenError::KeychainUnavailable),
-        ] {
-            assert_eq!(
-                InferenceTokenPolicy::launch_credential_with(&sub, &[], false, true, |_| outcome),
-                Err(InferenceTokenPolicyError::TokenRequired("alpha".to_owned()))
-            );
-        }
-        assert_eq!(
-            InferenceTokenPolicy::launch_credential_with(&sub, &[], false, true, |_| {
-                Ok(Some("tok-2".to_owned()))
-            })
-            .unwrap(),
-            LaunchCredential::InferenceToken("tok-2".to_owned())
-        );
     }
 }

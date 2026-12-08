@@ -42,10 +42,7 @@ pub use oauth::{
     ClaudeCredentialLock, CredentialRefresher, OAuthRefresh, OAuthRefreshResult,
     RefreshAttemptStore, RefreshDependencies,
 };
-pub use policy::{
-    CLAUDE_EXECUTABLE_KEY, ClaudeExecutable, InferenceTokenPolicy, InferenceTokenPolicyError,
-    LaunchCredential, PREFERENCES_DOMAIN, REQUIRE_INFERENCE_TOKEN_KEY,
-};
+pub use policy::{CLAUDE_EXECUTABLE_KEY, ClaudeExecutable, LaunchCredential, PREFERENCES_DOMAIN};
 pub use profile::{
     CANONICAL_DIRECTORIES, EndpointConfiguration, EndpointError, ManagementError,
     PreparedWorkspace, Profile, ProfileAuthKind, ProfileDiscovery, ProfileManager, ProfileStore,
@@ -54,9 +51,8 @@ pub use profile::{
 };
 pub use secrets::{
     APIKeyError, APIKeyStore, ConsoleAPIKey, ConsoleLogin, ConsoleLoginError, EndpointAPIKey,
-    EndpointKeyError, EndpointKeyStore, MintAccountIdentity, MintToken, MintTokenError,
-    MintTokenFlow, MintTokenProvenance, MintTokenStatus, MintTokenStore, ProfileKeychainItem,
-    ProfileKeychainItemKind, ProfileKeychainItems, ProfileKeychainLookup, is_control_or_format,
+    EndpointKeyError, EndpointKeyStore, ProfileKeychainItem, ProfileKeychainItemKind,
+    ProfileKeychainItems, ProfileKeychainLookup, is_control_or_format,
 };
 pub use shell::{ShellIntegration, ShellIntegrationError};
 pub use swap::{SwapError, SwapOptions, SwapPlan, parse_swap_args, plan_swap, plan_swap_with};

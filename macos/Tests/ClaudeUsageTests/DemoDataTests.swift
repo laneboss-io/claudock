@@ -37,10 +37,6 @@ final class DemoDataTests: XCTestCase {
         }
     }
 
-    func testPreviewInferenceTokenStatusNeedsNoKeychain() {
-        XCTAssertEqual(DemoData.mintStatus(profile: DemoData.profiles[0]), .notConfigured)
-    }
-
     func testPreviewIncludesOneSyntheticAPIKeyProfileOutsideTheSubscriptionList() {
         let profile = DemoData.apiKeyProfile
         XCTAssertEqual(profile.authKind, .apiKey)

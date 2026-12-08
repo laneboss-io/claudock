@@ -105,7 +105,7 @@ A name has 1 to 40 letters, numbers, hyphens, or underscores, and starts with a 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/profiles.png">
-  <img src="docs/screenshots/profiles-light.png" width="620" alt="Claudock Manage profiles in demo mode. Add an account offers Claude subscription, Console API key, and Console account (sign in), with a name field, Import folder, a sign-in checkbox, and Add profile. Below are the optional zsh integration switch and the profile list: personal is a subscription with Re-login and Set token, console is a Console API key with $187.42 left of $200.00 credit, Set credit, and Replace API key.">
+  <img src="docs/screenshots/profiles-light.png" width="620" alt="Claudock Manage profiles in demo mode. Add an account offers Claude subscription, Console API key, and Console account (sign in), with a name field, Import folder, a sign-in checkbox, and Add profile. Below are the optional zsh integration switch and the profile list: personal is a subscription with Re-login, console is a Console API key with $187.42 left of $200.00 credit, Set credit, and Replace API key.">
 </picture>
 
 *Synthetic demo profiles.*
@@ -197,11 +197,10 @@ claudock profile remove office
 
 Removing a profile keeps its folder, its conversations, and its credentials. To delete the credentials and the folder as well, follow these steps in order. Steps 2 to 4 cannot be undone.
 
-1. Remove the profile in Terminal, or with **Remove…** in Manage profiles. The command prints each credential the profile left in Keychain, with the command that deletes it, and then the profile's folder, quoted for the shell, which the profile list no longer shows once the profile is gone. The app shows the same in its notice, which stays until your next action in Manage profiles, so copy what you need first. A profile can leave up to five items. The command prints those that exist, and marks any that Keychain could not be asked about:
+1. Remove the profile in Terminal, or with **Remove…** in Manage profiles. The command prints each credential the profile left in Keychain, with the command that deletes it, and then the profile's folder, quoted for the shell, which the profile list no longer shows once the profile is gone. The app shows the same in its notice, which stays until your next action in Manage profiles, so copy what you need first. A profile can leave up to four active items. The command prints those that exist, and marks any that Keychain could not be asked about:
 
    - `Claude Code-credentials-…`: Claude Code's login for the profile's folder, for a subscription or a Console account.
    - `Claude Code-…`: the API key Claude Code made when you signed in to a Console account.
-   - `Claudock-inference-…`: an inference token saved in Claudock.
    - `Claudock-apikey-…`: a Console API key saved in Claudock.
    - `Claudock-endpointkey-…`: a third-party endpoint's key saved in Claudock.
 
@@ -226,7 +225,7 @@ Removing a profile keeps its folder, its conversations, and its credentials. To 
    security delete-generic-password -s 'SERVICE'
    ```
 
-3. Revoke the keys. Deleting an item does not revoke what it held: a key or token stays valid at Anthropic until it is revoked. Revoke a Console API key in the Console (Settings → API keys). For a Console sign-in, revoke the key Claude Code added to your Console workspace when you signed in. Revoke a Claude login or an inference token on claude.ai, and a third-party endpoint's key with its provider. Everything else that uses the key or token stops working.
+3. Revoke the keys. Deleting an item does not revoke what it held: a key or token stays valid at Anthropic until it is revoked. Revoke a Console API key in the Console (Settings → API keys). For a Console sign-in, revoke the key Claude Code added to your Console workspace when you signed in. Revoke a Claude login on claude.ai, and a third-party endpoint's key with its provider. Everything else that uses the key or token stops working.
 
 4. Delete the profile's folder if you no longer need it. Quit any Claude session running under the profile first. A folder Claudock created, under `~/Library/Application Support/Claudock/accounts/`, holds the profile's own files and links to your shared `~/.claude`. `rm -r` deletes the links, not what they point to. A folder you imported with `--directory` holds its own conversations, so keep it unless you no longer need them. Never run `rm -r` on `~/.claude` itself: it is your default account and the history all profiles share. Put the quoted path from the `Config folder:` line in place of `CONFIG_FOLDER`. If the line ends with a note about control characters, the name shown is not exact, so delete the folder in Finder instead:
 
@@ -234,7 +233,7 @@ Removing a profile keeps its folder, its conversations, and its credentials. To 
    rm -r CONFIG_FOLDER
    ```
 
-Removal itself deletes nothing in Keychain. To delete only a saved inference token and keep the profile, run `claudock profile clear-token NAME` or choose **Delete token** in **Manage token…**; see [Inference tokens](#inference-tokens-optional). The default profile cannot be removed, so Claudock never prints a delete command for its own login.
+Removal itself deletes nothing in Keychain. The default profile cannot be removed, so Claudock never prints a delete command for its own login.
 
 ## Start Claude with a profile
 
@@ -300,7 +299,7 @@ claudock run console -- -p --output-format json "Summarize what this folder cont
 - A Console profile started this way counts toward its credit like any other launch from Claudock, parallel runs included. [How the credit is counted](docs/GUIDE.md#track-the-console-credit).
 - A `-p` run shows no folder trust prompt, so a project's hooks and MCP servers run even in a folder you never trusted: run it only in folders you trust. It cannot ask you to approve a tool, so anything that would ask is denied unless a flag such as `--allowedTools` allows it. Claude Code's [headless guide](https://code.claude.com/docs/en/headless) covers these flags.
 
-A wrapper of your own that runs `claude` directly, instead of `claudock run`, gets none of what Claudock adds: no saved key or inference token, no Console credit tracking, and no clearing of inherited authentication variables. Call `claudock run NAME -- …` from the wrapper instead.
+A wrapper of your own that runs `claude` directly, instead of `claudock run`, gets none of what Claudock adds: no saved key, no Console credit tracking, and no clearing of inherited authentication variables. Call `claudock run NAME -- …` from the wrapper instead.
 
 ## Use Google Cloud Vertex AI
 
@@ -335,7 +334,7 @@ claudock run deepseek -- -p "Summarize what this folder contains"
 - The model is pinned. Claude Code gets it in every model slot: the main model, the Opus, Sonnet, Haiku, and Fable defaults, the small fast model, and subagents. `claudock run` refuses a `--model`, `--fallback-model`, or `--advisor` that names another model, before Claude starts.
 - Interactive choice is pinned too. Each launch passes Claude Code one `--settings` object whose `availableModels` lists only the pinned model, so `/model` refuses another model and the model picker hides the rest. Claudock writes no settings file for this. A `--settings` of your own is merged into that object; one that sets the model, the endpoint, or a credential is refused. A launch also stops when the folder's `.claude/settings.json`, or a `.claude/settings.local.json` Claude Code reads (the folder's, the repository root's, or for a worktree the main checkout's), sets its own token or offers another model, or when a project or managed settings file is not strict JSON Claudock can check. `--managed-settings`, `--project-config-root`, `--forward-home-settings`, `--deep-link-cwd-b64`, and `-w`/`--worktree` are refused, since they move or add settings Claudock cannot check.
 - The key reaches Claude Code as `ANTHROPIC_AUTH_TOKEN`, a bearer token, and the URL as `ANTHROPIC_BASE_URL`. Claude Code's nonessential traffic and its advisor tool are turned off, and inherited `OTEL_…` settings and other model-choosing variables are dropped. Like any credential in Claude Code's environment, the key is visible to the hooks, MCP servers, and commands a session runs, so start endpoint sessions only in folders you trust with it.
-- No Claude sign-in, inference token, or Console credit applies. The dashboard row shows `Third-party endpoint · HOST · MODEL` and "billed per token by the provider", with no meters. `claudock usage` and `claudock available` print a note instead of a row.
+- No Claude sign-in or Console credit applies. The dashboard row shows `Third-party endpoint · HOST · MODEL` and "billed per token by the provider", with no meters. `claudock usage` and `claudock available` print a note instead of a row.
 
 Change the endpoint or the model, or replace the key. The profile keeps its name, folder, and shared history:
 
@@ -480,38 +479,6 @@ This is an estimate, and the Console balance is authoritative:
 
 Set the credit again from the Console whenever you check it.
 
-## Inference tokens (optional)
-
-An inference token is a long-lived Claude Code token (`sk-ant-oat01-…`) for a subscription profile. Claudock keeps it in Keychain and passes it to Claude Code when it starts that profile, so Claude Code uses it instead of the profile's normal login. Console profiles do not use tokens.
-
-In the app, open **Manage profiles** and choose **Set token…** (or **Manage token…**) on the profile's row. **Paste token** saves a token you already have. **Create in browser** makes a new one. When a token is saved, or its status cannot be read, **Delete token** removes it from Keychain after you confirm.
-
-In Terminal:
-
-```sh
-claudock profile setup-token work
-pbpaste | claudock profile set-token work
-claudock profile tokens
-claudock profile clear-token work
-```
-
-- `setup-token` runs Claude Code's own token command for the profile. It signs in through your browser, so sign the browser in to that profile's claude.ai account first. A private window per account helps. Claude then prints a token.
-- Copy the token, then run `set-token`. It reads the token from standard input, never from arguments, and saves it in Keychain. Add `--expires 2027-10-09` if you know when it expires.
-- `tokens` lists each profile's token status and expiry, never the token. The status is `none`, `active`, `expired`, `pasted-unverified`, `n/a`, or `unavailable`.
-- `clear-token` deletes the token Claudock saved for the profile from Keychain, and only that: Claude Code's own login stays. It exits with status 1 when no token is saved. Afterwards `tokens` shows `none`, and a launch uses the profile's normal login, or stops if you require a token (below). It does not revoke the token at Anthropic.
-
-To make sure a launch never falls back to a profile's normal login, require a token:
-
-```sh
-claudock require-token on
-claudock require-token status
-claudock require-token off
-```
-
-With it on, `claudock run`, shortcuts, **Open in Terminal**, and **Continue as…** stop with instructions when a subscription profile's token is missing, expired, or unreadable. Signing in and `profile setup-token` always work. The same setting is **Require inference token to launch** in the … menu. It is off by default.
-
-Quota reading still uses the profile's normal login. A re-login warning in the dashboard does not mean the token expired.
-
 ## Shell integration (optional)
 
 The installed CLI works through `PATH` without shell integration. To add `claude-NAME` shortcuts in zsh, run `claudock shell enable` and open a new Terminal tab. In the optional app, the same setting is **Manage profiles → Enable claudock in zsh**. Enable it from the executable's final location: integration records the CLI path used to enable it.
@@ -520,7 +487,7 @@ The installed CLI works through `PATH` without shell integration. To add `claude
 - It writes `init.zsh` and an `integration.json` record in `~/.config/claudock/`, and adds one marked loader block to `.zshrc`, after backing up an existing file.
 - Adding, renaming, or removing a profile never edits `.zshrc`. Shells running the current integration pick up new shortcuts before your next command.
 - Your own aliases, functions, and programs with the same name win. Use `claudock run NAME` for those profiles.
-- A wrapper you wrote that runs `claude` directly, instead of `claudock run`, does not use saved inference tokens or Console credit tracking.
+- A wrapper you wrote that runs `claude` directly, instead of `claudock run`, does not use saved API keys or Console credit tracking.
 
 If integration was on before you updated from a version older than 1.6.0, open the updated app once, then load the new version in each open tab:
 
@@ -550,10 +517,6 @@ claudock profile add NAME --endpoint URL --model MODEL [--behaves-as CATALOG_MOD
 claudock profile set-key NAME                                                                     # Save a Console API key or endpoint key (from stdin)
 claudock profile set-endpoint NAME [--endpoint URL] [--model MODEL] [--behaves-as CATALOG_MODEL]  # Show or change an endpoint profile's URL and model
 claudock profile set-credit NAME AMOUNT                                                           # Record the Console credit left, in US dollars
-claudock profile set-token NAME [--expires ISO8601_DATE]                                          # Save an inference token (token from stdin)
-claudock profile setup-token NAME                                                                 # Create an inference token through Claude Code
-claudock profile tokens                                                                           # Show each profile's token status
-claudock profile clear-token NAME                                                                 # Delete a profile's saved inference token
 claudock profile rename NAME NEWNAME                                                              # Rename a profile; its data and login stay
 claudock profile remove NAME                                                                      # Remove a profile; Claude data and credentials stay
 claudock profile login NAME [--console]                                                           # Sign in again; --console uses a Console account
@@ -562,7 +525,6 @@ claudock profile import-shell                                                   
 claudock run NAME [--allow-cross-provider-resume] [-- CLAUDE_ARGS...]                             # Start Claude Code under a profile
 claudock usage [--max-age SECONDS | --fresh]                                                      # Print limits and Console credit
 claudock available [--names] [--max-age SECONDS | --fresh]                                        # List profiles with usage left, most first
-claudock require-token on|off|status                                                              # Require an inference token to launch
 claudock shell enable|disable|status                                                              # Turn zsh integration on or off, or check it
 claudock version                                                                                  # Print the version
 claudock help                                                                                     # Print this list and notes
@@ -575,11 +537,10 @@ claudock help                                                                   
 | Symptom | What to do |
 | --- | --- |
 | `Claude is limiting requests. Refresh will retry after a cooldown.` | Claude rate-limited that account. Wait. Claudock asks again when the cooldown ends, and `--fresh` does not skip it. The last good reading stays on screen, and `claudock usage` prints it with a `rate limited until` note. |
-| `The account information does not match this profile. Use the matching account or replace its token.` or `NAME's saved inference token belongs to a different account than its current Claude login.` | The token and the profile's login are for different accounts. Sign the browser in to the right claude.ai account, then run `claudock profile login NAME` to fix the login, or make a token for the current login: choose **Create in browser** in **Set token…**, or run `claudock profile setup-token NAME` and save it as shown under Inference tokens. |
 | `Sign in to this Claude profile to see usage.` | The profile has no usable login. Choose **Re-login** in **Manage profiles**, or run `claudock profile login NAME`. |
 | `NAME is not signed in to a Console account. Sign in with: claudock profile login NAME` | The Console sign-in was cancelled, failed, or removed. Run that command, or choose **Sign in…** on the profile's row in **Manage profiles**. |
 | `Credit balance too low · Add funds` in an interactive session on a Console profile | Check the balance in the Console first, and add funds there if the credit is used up. If the Console shows credit and headless `-p` runs work, Anthropic may refuse interactive use of that credit. See [Interactive sessions on Console credit](#interactive-sessions-on-console-credit). |
-| The browser is signed in to the wrong account during a sign-in or `setup-token` | Use a private browsing window, one per account, or sign the browser out first. |
+| The browser is signed in to the wrong account during a sign-in | Use a private browsing window, one per account, or sign the browser out first. |
 | `NAME is pinned to the model MODEL; --model can name only that model.` | The endpoint profile serves one model. Leave `--model` out, or pin another one with `claudock profile set-endpoint NAME --model MODEL`. |
 | `No endpoint key is saved for 'NAME'.` | Save the provider's key with `claudock profile set-key NAME`, from a key file or the clipboard as when you added it. |
 | `NAME: FILE sets env.ANTHROPIC_AUTH_TOKEN, which Claude Code would send to HOST instead of the endpoint key.` | A project's settings carry their own token for Claude Code. Remove that `env` entry, or start the endpoint profile in another folder. |
@@ -595,7 +556,7 @@ More messages and fixes are in the [guide's troubleshooting table](docs/GUIDE.md
 
 - No Claudock account and no hosted backend. Profiles live on your Mac.
 - No telemetry and no transcript uploads. Local activity is read locally. For Console credit, Claudock points Claude Code's per-request cost reports at `claudock` itself on `127.0.0.1`, so they stay on the Mac unless a Claude Code setting of yours redirects them.
-- Quota credentials stay in Claude's existing store. Inference tokens, Console API keys, and third-party endpoint keys use their own Keychain items and reach Claude only through its launch environment.
+- Quota credentials stay in Claude's existing store. Console API keys and third-party endpoint keys use their own Keychain items and reach Claude only through its launch environment.
 - A third-party endpoint profile sends your prompts, files Claude reads, and tool results to that endpoint's provider, under the provider's terms.
 
 Starting or continuing Claude is an explicit action. It uses Claude's normal settings, authentication, and permissions. See [privacy and security details](SECURITY.md).

@@ -90,11 +90,6 @@ char *claudock_endpoint_key_status_json(const char *request_json);
 char *claudock_endpoint_key_save_json(const char *request_json);
 char *claudock_endpoint_key_delete_json(const char *request_json);
 char *claudock_console_login_status_json(const char *request_json);
-char *claudock_mint_token_status_json(const char *request_json);
-char *claudock_mint_token_import_json(const char *request_json);
-char *claudock_mint_token_delete_json(const char *request_json);
-char *claudock_mint_token_flow_start_json(const char *request_json);
-char *claudock_mint_token_flow_finish_json(const char *request_json);
 char *claudock_profile_keychain_lookup_json(const char *request_json);
 
 // --- Credit Ledger ---
@@ -108,11 +103,6 @@ char *claudock_shell_status_json(const char *home);
 char *claudock_shell_enable_json(const char *request_json);
 char *claudock_shell_disable_json(const char *home);
 char *claudock_shell_upgrade_if_enabled_json(const char *home);
-
-// --- Inference Token Policy ---
-
-char *claudock_require_token_status_json(const char *home);
-char *claudock_require_token_set_json(const char *request_json);
 
 // --- Launch & Executable Resolution ---
 

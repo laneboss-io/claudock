@@ -329,10 +329,9 @@ final class ClaudockCoreTests: XCTestCase {
         }
     }
 
-    func testSecretsCreditPolicyAndShellIntegrationThroughFFI() throws {
+    func testSecretsCreditAndShellIntegrationThroughFFI() throws {
         try withTempHome { home in
             try withFileCredentialStore(in: home) {
-                let sub = try ClaudockKernel.addProfile(name: "sub", home: home.path)
                 let con = try ClaudockKernel.addConsoleLoginProfile(name: "billing", home: home.path)
 
                 // ConsoleLogin org name + status.
@@ -343,23 +342,6 @@ final class ClaudockCoreTests: XCTestCase {
                 XCTAssertFalse(conStatus.signedIn)
                 XCTAssertEqual(conStatus.organizationName, "Acme Labs")
 
-                // MintToken import -> status -> delete round-trip.
-                let mt0 = try ClaudockKernel.mintTokenStatus(profile: sub, home: home.path)
-                XCTAssertEqual(mt0.status, "none")
-                let future = Date(timeIntervalSince1970: 1_900_000_000)
-                let mt1 = try ClaudockKernel.importMintToken(
-                    "sk-ant-oat01-ffi_test_token_123",
-                    profile: sub,
-                    expiresAt: future,
-                    home: home.path
-                )
-                XCTAssertEqual(mt1.status, "pasted-unverified")
-                let mt2 = try ClaudockKernel.mintTokenStatus(profile: sub, home: home.path)
-                XCTAssertEqual(mt2.status, "pasted-unverified")
-                let del = try ClaudockKernel.deleteMintToken(profile: sub, home: home.path)
-                XCTAssertTrue(del.deleted)
-                XCTAssertEqual(try ClaudockKernel.mintTokenStatus(profile: sub, home: home.path).status, "none")
-
                 // Credit ledger get nil -> set -> get round-trip.
                 XCTAssertNil(try ClaudockKernel.getCreditStatus(profile: con, home: home.path))
                 let setCredit = try ClaudockKernel.setCreditBalance("187.42", profile: con, home: home.path)
@@ -368,13 +350,6 @@ final class ClaudockCoreTests: XCTestCase {
                 XCTAssertFalse(setCredit.isLow)
                 let gotCredit = try XCTUnwrap(try ClaudockKernel.getCreditStatus(profile: con, home: home.path))
                 XCTAssertEqual(gotCredit.leftText, "$187.42")
-
-                // Policy round-trip (isolated plist under temp home).
-                XCTAssertFalse(try ClaudockKernel.isInferenceTokenRequired(home: home.path))
-                try ClaudockKernel.setInferenceTokenRequired(true, home: home.path)
-                XCTAssertTrue(try ClaudockKernel.isInferenceTokenRequired(home: home.path))
-                try ClaudockKernel.setInferenceTokenRequired(false, home: home.path)
-                XCTAssertFalse(try ClaudockKernel.isInferenceTokenRequired(home: home.path))
 
                 // Shell integration enable -> status -> upgrade -> disable round-trip.
                 let fakeCLI = home.appendingPathComponent("claudock-bin")
@@ -417,18 +392,14 @@ final class ClaudockCoreTests: XCTestCase {
         }
     }
 
-    func testAnalyticsMintFlowCredentialDetailsAndReadAccountThroughFFI() async throws {
+    func testAnalyticsCredentialDetailsAndReadAccountThroughFFI() async throws {
         try withTempHome { home in
             try withFileCredentialStore(in: home) {
                 let added = try ProfileManager.add(name: "alpha", home: home.path)
                 let cfgURL = URL(fileURLWithPath: added.configDirectory, isDirectory: true)
-                let acctUUID = UUID().uuidString.lowercased()
-                let orgUUID = UUID().uuidString.lowercased()
                 let stateObj: [String: Any] = [
                     "oauthAccount": [
                         "emailAddress": "alpha@example.test",
-                        "accountUuid": acctUUID,
-                        "organizationUuid": orgUUID,
                     ],
                 ]
                 try JSONSerialization.data(withJSONObject: stateObj)
@@ -438,12 +409,6 @@ final class ClaudockCoreTests: XCTestCase {
                 let details = CredentialStore.details(for: added, includePlan: false, home: home.path)
                 XCTAssertEqual(details.email, "alpha@example.test")
                 XCTAssertNil(details.plan)
-
-                // MintTokenFlow start generates PKCE authorization URL.
-                let flow = try MintTokenFlow(profile: added, home: home.path)
-                XCTAssertEqual(flow.authorizationURL.host, "claude.com")
-                XCTAssertTrue(flow.authorizationURL.absoluteString.contains("scope=user%3Ainference"))
-                XCTAssertTrue(flow.authorizationURL.absoluteString.contains("code_challenge_method=S256"))
 
                 // SessionAnalytics + incremental cache round-trip through FFI.
                 let projects = cfgURL.appendingPathComponent("projects/-Users-tester-proj", isDirectory: true)
@@ -588,107 +553,29 @@ final class ClaudockCoreTests: XCTestCase {
         }
     }
 
-    func testReadAccountReportsHasInferenceTokenForSignInFailuresThroughFFI() throws {
+    func testReadAccountClassifiesSignInFailureAsAttentionAndHealthyAsAvailable() throws {
         try withTempHome { home in
             try withFileCredentialStore(in: home) {
-                let sub = try ProfileManager.add(name: "tokenonly", home: home.path)
-                let cfgURL = URL(fileURLWithPath: sub.configDirectory, isDirectory: true)
-                let acctUUID = UUID().uuidString.lowercased()
-                let orgUUID = UUID().uuidString.lowercased()
+                let sub = try ProfileManager.add(name: "subcheck", home: home.path)
                 let now = Date()
                 let fetcher = UsageFetcher(home: home.path, lockWait: 2)
                 defer { fetcher.finish() }
 
-                // 1. No OAuth credentials and no inference token -> hasInferenceToken == false -> .attention.
+                // 1. No OAuth credentials -> .failed(.noCredentials) -> .attention.
                 let readingNone = fetcher.readAccount(sub, maxAge: 0, renew: false)
                 XCTAssertEqual(readingNone.usage, .failed(.noCredentials))
-                XCTAssertFalse(readingNone.hasInferenceToken)
                 XCTAssertEqual(
                     AccountAvailability.classify(
                         profile: sub,
                         snapshot: nil,
                         error: .noCredentials,
                         credit: nil,
-                        hasInferenceToken: readingNone.hasInferenceToken,
                         now: now
                     ),
                     .attention
                 )
 
-                // 2. Active pasted-unverified inference token -> hasInferenceToken == true -> .untracked.
-                _ = try MintTokenStore.importToken(
-                    raw: "sk-ant-oat01-ffi_inference_only_token_1",
-                    profile: sub,
-                    expiresAt: now.addingTimeInterval(3600),
-                    home: home.path
-                )
-                let readingImported = fetcher.readAccount(sub, maxAge: 0, renew: false)
-                XCTAssertEqual(readingImported.usage, .failed(.noCredentials))
-                XCTAssertTrue(readingImported.hasInferenceToken)
-                XCTAssertEqual(
-                    AccountAvailability.classify(
-                        profile: sub,
-                        snapshot: nil,
-                        error: .noCredentials,
-                        credit: nil,
-                        hasInferenceToken: readingImported.hasInferenceToken,
-                        now: now
-                    ),
-                    .untracked
-                )
-
-                // 3. Expired inference token -> hasInferenceToken == false -> .attention.
-                _ = try MintTokenStore.importToken(
-                    raw: "sk-ant-oat01-ffi_expired_token_2",
-                    profile: sub,
-                    expiresAt: now.addingTimeInterval(-60),
-                    home: home.path
-                )
-                let readingExpired = fetcher.readAccount(sub, maxAge: 0, renew: false)
-                XCTAssertEqual(readingExpired.usage, .failed(.noCredentials))
-                XCTAssertFalse(readingExpired.hasInferenceToken)
-                XCTAssertEqual(
-                    AccountAvailability.classify(
-                        profile: sub,
-                        snapshot: nil,
-                        error: .noCredentials,
-                        credit: nil,
-                        hasInferenceToken: readingExpired.hasInferenceToken,
-                        now: now
-                    ),
-                    .attention
-                )
-
-                // 4. Mismatched account identity -> hasInferenceToken == false -> .attention.
-                let state1: [String: Any] = [
-                    "oauthAccount": ["accountUuid": acctUUID, "organizationUuid": orgUUID],
-                ]
-                try JSONSerialization.data(withJSONObject: state1)
-                    .write(to: cfgURL.appendingPathComponent(".claude.json"))
-                _ = try MintTokenStore.importToken(
-                    raw: "sk-ant-oat01-ffi_bound_token_3",
-                    profile: sub,
-                    expiresAt: now.addingTimeInterval(3600),
-                    home: home.path
-                )
-                let otherState: [String: Any] = [
-                    "oauthAccount": [
-                        "accountUuid": UUID().uuidString.lowercased(),
-                        "organizationUuid": orgUUID,
-                    ],
-                ]
-                try JSONSerialization.data(withJSONObject: otherState)
-                    .write(to: cfgURL.appendingPathComponent(".claude.json"))
-                let readingMismatch = fetcher.readAccount(sub, maxAge: 0, renew: false)
-                XCTAssertEqual(readingMismatch.usage, .failed(.noCredentials))
-                XCTAssertFalse(readingMismatch.hasInferenceToken)
-
-                // 5. Restore matching account identity + write fresh usage cache -> Current reading skips lookup (false).
-                try JSONSerialization.data(withJSONObject: state1)
-                    .write(to: cfgURL.appendingPathComponent(".claude.json"))
-                let readingRestored = fetcher.readAccount(sub, maxAge: 0, renew: false)
-                XCTAssertTrue(readingRestored.hasInferenceToken)
-
+                // 2. Fresh usage cache -> .current -> .available.
                 let claudock = home.appendingPathComponent("Library/Application Support/Claudock", isDirectory: true)
                 let svc = CredentialStore.serviceName(for: sub)
                 let fmt = ISO8601DateFormatter()
@@ -718,14 +605,12 @@ final class ClaudockCoreTests: XCTestCase {
                     XCTFail("expected current cached reading")
                     return
                 }
-                XCTAssertFalse(readingHealthy.hasInferenceToken)
                 XCTAssertEqual(
                     AccountAvailability.classify(
                         profile: sub,
                         snapshot: live.snapshot,
                         error: nil,
                         credit: nil,
-                        hasInferenceToken: readingHealthy.hasInferenceToken,
                         now: now
                     ),
                     .available

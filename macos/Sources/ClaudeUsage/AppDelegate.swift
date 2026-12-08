@@ -44,7 +44,7 @@ import SwiftUI
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    /// Closing with a sheet attached (e.g. Set token while the browser is in front) would hide the
+    /// Closing with a sheet attached (e.g. Manage profiles or Replace API key) would hide the
     /// sheet but leave it attached, and the reopened popover would ignore every click.
     func popoverShouldClose(_ popover: NSPopover) -> Bool {
         popover.contentViewController?.view.window?.attachedSheet == nil

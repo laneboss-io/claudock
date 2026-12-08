@@ -8,7 +8,6 @@ struct ProfileManagerView: View {
     @State private var configPath = ""
     @State private var editing: Profile?
     @State private var deleting: Profile?
-    @State private var minting: Profile?
     @State private var replacingKey: Profile?
     @State private var settingCredit: Profile?
     @State private var lastCredentialProfile: Profile?
@@ -170,9 +169,6 @@ struct ProfileManagerView: View {
                 }
             }
             .interactiveDismissDisabled(busy)
-            .sheet(item: $minting, onDismiss: {
-                if let profile = lastCredentialProfile { Task { await readCredentialStatus(profile) } }
-            }) { profile in MintTokenView(profile: profile, tokenSaved: hasSavedToken(profile)) }
             .sheet(item: $replacingKey, onDismiss: {
                 if let profile = lastCredentialProfile { Task { await readCredentialStatus(profile) } }
             }) { profile in APIKeyView(profile: profile) }
@@ -184,7 +180,7 @@ struct ProfileManagerView: View {
                 Button("Cancel", role: .cancel) { deleting = nil }
                 Button("Remove profile", role: .destructive) { remove(profile) }.disabled(actionsUnavailable)
             } message: { profile in
-                Text("Remove \(profile.name) from Claudock? Shared conversations and settings, this account's config folder and its credentials in Keychain (a login, key, or token), and your own shell commands will be kept. Only shortcuts still owned by Claudock are removed when a loaded integration next synchronizes.")
+                Text("Remove \(profile.name) from Claudock? Shared conversations and settings, this account's config folder and its credentials in Keychain (a login or key), and your own shell commands will be kept. Only shortcuts still owned by Claudock are removed when a loaded integration next synchronizes.")
             }
     }
     private var canSave: Bool {
@@ -194,24 +190,13 @@ struct ProfileManagerView: View {
     private func credentialButtonTitle(_ profile: Profile) -> String {
         if profile.authKind == .apiKey { return "Replace API key…" }
         if profile.authKind == .endpoint { return "Replace key…" }
-        switch credentialStatuses[profile.id] {
-        case .token(.active)?, .token(.expired)?, .token(.imported)?: return "Manage token…"
-        default: return "Set token…"
-        }
-    }
-    /// Whether an inference token item may exist for the row: its latest status read could not read it, as with a token
-    /// that no longer decodes, which is the one to delete, or found one, one that belongs to another login included.
-    private func hasSavedToken(_ profile: Profile) -> Bool {
-        if unavailableCredentialStatuses.contains(profile.id) { return true }
-        switch credentialStatuses[profile.id] {
-        case .token(.active)?, .token(.expired)?, .token(.imported)?, .tokenOfAnotherAccount?: return true
-        default: return false
-        }
+        return ""
     }
     private func beginCredentialChange(_ profile: Profile) {
-        guard !actionsUnavailable, !profile.isVertex, profile.discoveryNote == nil, profile.authKind != .consoleLogin else { return }
+        guard !actionsUnavailable, !profile.isVertex, profile.discoveryNote == nil,
+              profile.authKind == .apiKey || profile.authKind == .endpoint else { return }
         lastCredentialProfile = profile
-        if profile.authKind == .apiKey || profile.authKind == .endpoint { replacingKey = profile } else { minting = profile }
+        replacingKey = profile
     }
     private func credentialStatusDescription(_ profile: Profile) -> String {
         let apiKey = profile.authKind == .apiKey, console = profile.authKind == .consoleLogin, endpoint = profile.authKind == .endpoint
@@ -223,14 +208,14 @@ struct ProfileManagerView: View {
             return label + " · \(credit.leftText) left of \(credit.balanceText) estimated budget"
         }
         if profile.authKind == .codex { return "Codex profile" }
-        if store.isDemo && profile.authKind == .subscription { return "Inference token: demo preview" }
-        if profile.isVertex || profile.discoveryNote != nil { return "Inference token unavailable for this profile" }
+        if profile.isVertex { return "Vertex AI (imported)" }
+        if profile.discoveryNote != nil { return "Imported profile" }
+        if profile.authKind == .subscription { return "Claude subscription · uses Claude Code login" }
         if unavailableCredentialStatuses.contains(profile.id) {
-            return apiKey ? "API key status unavailable" : console ? "Console sign-in status unavailable"
-                : endpoint ? "Endpoint key status unavailable" : "Inference token status unavailable"
+            return apiKey ? "API key status unavailable" : console ? "Console sign-in status unavailable" : "Endpoint key status unavailable"
         }
         guard let status = credentialStatuses[profile.id] else {
-            return apiKey ? "Checking API key…" : console ? "Checking Console sign-in…" : endpoint ? "Checking endpoint key…" : "Checking inference token…"
+            return apiKey ? "Checking API key…" : console ? "Checking Console sign-in…" : endpoint ? "Checking endpoint key…" : ""
         }
         switch status {
         case .endpointKey(let saved):
@@ -249,24 +234,17 @@ struct ProfileManagerView: View {
             if let error = account?.creditError { return "Console API key · " + error }
             guard let credit = account?.credit else { return "Console API key · no credit set" }
             return "Console API key · \(credit.leftText) left of \(credit.balanceText) credit"
-        case .token(.notConfigured): return "No inference token"
-        case .token(.active(let expiry)):
-            return "Inference token \(expiry > store.now ? "expires" : "expired") \(expiry.formatted(date: .abbreviated, time: .shortened))"
-        case .token(.expired(let expiry)): return "Inference token expired \(expiry.formatted(date: .abbreviated, time: .shortened))"
-        case .token(.imported(let expiry)):
-            if let expiry {
-                return "Pasted token · account unverified · \(expiry > store.now ? "expires" : "expired") \(expiry.formatted(date: .abbreviated, time: .shortened))"
-            }
-            return "Pasted token · expiry unknown · account unverified"
-        case .tokenOfAnotherAccount:
-            return "Inference token belongs to a different account than this login · use Re-login with that account, or Set token… to replace it"
         }
     }
     private var credentialStatusProfiles: [Profile] {
-        store.accounts.map(\.profile).filter { !$0.isVertex && $0.authKind != .vertex && $0.authKind != .codex && $0.discoveryNote == nil }
+        store.accounts.map(\.profile).filter {
+            !$0.isVertex && $0.discoveryNote == nil
+                && ($0.authKind == .apiKey || $0.authKind == .consoleLogin || $0.authKind == .endpoint)
+        }
     }
     private func readCredentialStatus(_ profile: Profile) async {
-        guard !profile.isVertex, profile.discoveryNote == nil else { return }
+        guard !profile.isVertex, profile.discoveryNote == nil,
+              profile.authKind == .apiKey || profile.authKind == .consoleLogin || profile.authKind == .endpoint else { return }
         let isDemo = store.isDemo
         let request = UUID()
         credentialStatusRequests[profile.id] = request
@@ -281,7 +259,7 @@ struct ProfileManagerView: View {
             unavailableCredentialStatuses.insert(profile.id)
         }
     }
-    /// Reads every listed profile's inference token or API key status once per sheet opening
+    /// Reads every listed Console or endpoint profile's credential status once per sheet opening
     /// or profile change, off the main actor and at most four at a time (each read may start a
     /// `security` process). Results are published together, at most every 100 ms, so rows do not
     /// re-render the sheet one by one and a slow read does not hold back the others.
@@ -503,8 +481,8 @@ struct ProfileManagerView: View {
 /// only reach the sheet's state and the store, which stay the same objects.
 private struct ProfileRow: View, Equatable {
     let profile: Profile
-    /// The inference token, the Console API key of an API-key profile, the sign-in of a Console-login profile, or the
-    /// endpoint and key of a third-party endpoint profile.
+    /// The Console API key of an API-key profile, the sign-in of a Console-login profile, the
+    /// endpoint and key of a third-party endpoint profile, or the subscription/account kind.
     let credentialStatus: String
     let credentialButton: String
     let actionsUnavailable: Bool
@@ -587,13 +565,6 @@ private struct ProfileRow: View, Equatable {
                         .accessibilityIdentifier("replaceEndpointKey-\(profile.id)")
                         .accessibilityLabel("Replace the third-party endpoint key for \(profile.name)")
                         .help("Paste a new key for this endpoint; it replaces the key saved in Keychain")
-                } else if profile.authKind == .subscription {
-                    Button(credentialButton, action: setCredential)
-                        .buttonStyle(.bordered).controlSize(.small)
-                        .disabled(actionsUnavailable || profile.isVertex || profile.discoveryNote != nil)
-                        .accessibilityIdentifier("mintToken-\(profile.id)")
-                        .accessibilityLabel("Set or replace inference token for \(profile.name)")
-                        .help("Paste an existing inference token or create one in your browser")
                 }
             }
         }.padding(.vertical, 13)
@@ -602,9 +573,6 @@ private struct ProfileRow: View, Equatable {
 
 /// What a row shows about its launch credential.
 private enum CredentialStatus: Equatable {
-    case token(MintTokenStatus)
-    /// The saved token was bound to an account other than the profile's current login.
-    case tokenOfAnotherAccount
     case apiKey(saved: Bool)
     /// Whether Claude Code's Console sign-in keeps an API key for the profile.
     case consoleLogin(signedIn: Bool)
@@ -612,7 +580,7 @@ private enum CredentialStatus: Equatable {
     case endpointKey(saved: Bool)
 }
 
-/// Reads one profile's credential status; it may start a `security` process, so call it off the main actor.
+/// Reads one Console or endpoint profile's credential status; it may start a `security` process, so call it off the main actor.
 private func readLaunchCredential(_ profile: Profile, isDemo: Bool) throws -> CredentialStatus {
     if profile.authKind == .apiKey {
         return .apiKey(saved: isDemo ? DemoData.apiKeySaved(profile: profile) : try APIKeyStore.isSaved(profile: profile))
@@ -620,9 +588,5 @@ private func readLaunchCredential(_ profile: Profile, isDemo: Bool) throws -> Cr
     if profile.authKind == .consoleLogin {
         return .consoleLogin(signedIn: isDemo ? DemoData.consoleSignedIn(profile: profile) : try ConsoleLogin.isSignedIn(profile: profile))
     }
-    if profile.authKind == .endpoint {
-        return .endpointKey(saved: isDemo ? true : try EndpointKeyStore.isSaved(profile: profile))
-    }
-    do { return .token(isDemo ? DemoData.mintStatus(profile: profile) : try MintTokenStore.status(profile: profile)) }
-    catch MintTokenError.accountMismatch { return .tokenOfAnotherAccount }
+    return .endpointKey(saved: isDemo ? true : try EndpointKeyStore.isSaved(profile: profile))
 }

@@ -1,11 +1,10 @@
-use chrono::{DateTime, Local, NaiveDate, SecondsFormat, Utc};
+use chrono::{DateTime, Local, SecondsFormat, Utc};
 use claudock_core::{
     APICreditAmount, APICreditError, APICreditLaunch, APICreditLaunchError, APICreditStatus,
     APICreditStore, APIKeyStore, AccountAvailability, ClaudeExecutable, ConsoleAPIKey,
     ConsoleLogin, CredentialStore, CreditDecimal, EndpointAPIKey, EndpointConfiguration,
     EndpointKeyStore, EndpointLaunch, EndpointLaunchError, EndpointSession, EndpointSessionOutcome,
-    InferenceTokenPolicy, InferenceTokenPolicyError, LaunchCommand, LaunchCredential,
-    MintTokenError, MintTokenStore, MonitorError, Profile, ProfileAuthKind, ProfileKeychainItems,
+    LaunchCommand, LaunchCredential, MonitorError, Profile, ProfileAuthKind, ProfileKeychainItems,
     ProfileManager, ProfileStore, SharedProfileWorkspace, SharedWorkspaceSyncOptions,
     ShellIntegration, SwapOptions, UsageClient, UsageFetcher, UsageReading, UsageResult, VERSION,
     VertexConfiguration, is_control_or_format, parse_swap_args, plan_swap, shell_quote,
@@ -79,17 +78,6 @@ enum Command {
         selector: String,
         amount: CreditDecimal,
     },
-    ProfileSetToken {
-        selector: String,
-        expires: Option<DateTime<Utc>>,
-    },
-    ProfileClearToken {
-        selector: String,
-    },
-    ProfileSetupToken {
-        selector: String,
-    },
-    ProfileTokens,
     ProfileLogin {
         selector: String,
         console: bool,
@@ -117,7 +105,6 @@ enum Command {
     ShellDisable,
     ShellStatus,
     ShellProfileNames,
-    RequireToken(Option<bool>),
     Usage {
         max_age_secs: u64,
         json: bool,
@@ -464,93 +451,6 @@ fn run(args: &[String]) -> Result<ExitCode, (u8, String)> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::ProfileSetToken { selector, expires } => {
-            let home = home_dir().map_err(|m| (1u8, m))?;
-            let profile = resolve_token_profile(&selector, &home)?;
-            let raw = read_secret_input("Inference token: ").map_err(|m| (1u8, m))?;
-            let token = MintTokenStore::import_token(&raw, &profile, expires, &home)
-                .map_err(|e| (1u8, e.to_string()))?;
-            let exp_text = token
-                .expires_at
-                .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true))
-                .unwrap_or_else(|| "unknown".to_owned());
-            println!(
-                "Saved an inference token for {} in Keychain; 'claudock run {}' uses it. Expires: {exp_text}. Its account is not verified.",
-                profile.name(),
-                profile.name()
-            );
-            Ok(ExitCode::SUCCESS)
-        }
-        Command::ProfileClearToken { selector } => {
-            let home = home_dir().map_err(|m| (1u8, m))?;
-            let profile = resolve_token_profile(&selector, &home)?;
-            let deleted =
-                MintTokenStore::delete(&profile, &home).map_err(|e| (1u8, e.to_string()))?;
-            if !deleted {
-                return Err((
-                    1u8,
-                    format!("No inference token is saved for '{}'.", profile.name()),
-                ));
-            }
-            println!(
-                "Deleted the inference token saved for {} from Keychain (service {}). Claude Code's own login was not touched.",
-                profile.name(),
-                MintTokenStore::service_name(&profile)
-            );
-            let required = InferenceTokenPolicy::is_required(&home).unwrap_or(false);
-            if required {
-                println!(
-                    "Claudock requires an inference token to launch, so 'claudock run {}' is refused until you save one: claudock profile setup-token {}, then pbpaste | claudock profile set-token {}.",
-                    profile.name(),
-                    profile.name(),
-                    profile.name()
-                );
-            } else {
-                println!(
-                    "'claudock run {}' now starts Claude with the profile's normal login.",
-                    profile.name()
-                );
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        Command::ProfileSetupToken { selector } => {
-            let home = home_dir().map_err(|m| (1u8, m))?;
-            let profile = resolve_token_profile(&selector, &home)?;
-            let notice = format!(
-                "Sign the browser in to the claude.ai account for {} first. When the token is shown, save it with: pbpaste | claudock profile set-token {}",
-                profile.name(),
-                profile.name()
-            );
-            launch_profile(
-                &profile,
-                &["setup-token".to_owned()],
-                true,
-                Some(&notice),
-                false,
-                &home,
-            )
-        }
-        Command::ProfileTokens => {
-            let home = home_dir().map_err(|m| (1u8, m))?;
-            let profiles = ProfileStore::load(&home).map_err(|e| (1u8, e.to_string()))?;
-            let now = Utc::now();
-            let mut out = io::stdout().lock();
-            let _ = writeln!(out, "PROFILE\tTOKEN_STATUS\tEXPIRES_UTC");
-            for profile in &profiles {
-                let (status, expires) = MintTokenStore::cli_status(profile, &home, now);
-                let line = [field(&profile.name()), field(status), field(&expires)].join("\t");
-                let _ = writeln!(out, "{line}");
-            }
-            drop(out);
-            let required = InferenceTokenPolicy::is_required(&home).unwrap_or(false);
-            let mut err = io::stderr().lock();
-            let _ = writeln!(
-                err,
-                "require-token: {}",
-                if required { "on" } else { "off" }
-            );
-            Ok(ExitCode::SUCCESS)
-        }
         Command::ProfileLogin { selector, console } => {
             let home = home_dir().map_err(|m| (1u8, m))?;
             let profile = resolve_profile(&selector, &home)?;
@@ -570,14 +470,14 @@ fn run(args: &[String]) -> Result<ExitCode, (u8, String)> {
                         .iter()
                         .map(|s| (*s).to_owned())
                         .collect();
-                    launch_profile(&profile, &args, true, None, false, &home)
+                    launch_profile(&profile, &args, true, false, &home)
                 }
                 ProfileAuthKind::ConsoleLogin => {
                     let args: Vec<String> = CONSOLE_SIGN_IN_ARGS
                         .iter()
                         .map(|s| (*s).to_owned())
                         .collect();
-                    launch_profile(&profile, &args, true, None, false, &home)
+                    launch_profile(&profile, &args, true, false, &home)
                 }
                 ProfileAuthKind::ApiKey => {
                     if !console {
@@ -615,7 +515,7 @@ fn run(args: &[String]) -> Result<ExitCode, (u8, String)> {
                     "cannot enter the profile swap working directory".to_owned(),
                 )
             })?;
-            launch_profile(&plan.target, &plan.vendor_args, false, None, false, &home)
+            launch_profile(&plan.target, &plan.vendor_args, false, false, &home)
         }
         Command::ProfileSync {
             dry_run,
@@ -675,7 +575,6 @@ fn run(args: &[String]) -> Result<ExitCode, (u8, String)> {
                 &profile,
                 &claude_args,
                 false,
-                None,
                 allow_cross_provider_resume,
                 &home,
             )
@@ -726,18 +625,18 @@ fn run(args: &[String]) -> Result<ExitCode, (u8, String)> {
                             .iter()
                             .map(|s| (*s).to_owned())
                             .collect();
-                        return launch_profile(profile, &args, true, None, false, &home);
+                        return launch_profile(profile, &args, true, false, &home);
                     }
                     ProfileAuthKind::Subscription => {
                         let args: Vec<String> = CLAUDE_AI_SIGN_IN_ARGS
                             .iter()
                             .map(|s| (*s).to_owned())
                             .collect();
-                        return launch_profile(profile, &args, true, None, false, &home);
+                        return launch_profile(profile, &args, true, false, &home);
                     }
                 }
             }
-            launch_profile(profile, &claude_args, false, None, false, &home)
+            launch_profile(profile, &claude_args, false, false, &home)
         }
         Command::ShellEnable => {
             let home = home_dir().map_err(|m| (1u8, m))?;
@@ -768,28 +667,6 @@ fn run(args: &[String]) -> Result<ExitCode, (u8, String)> {
             for name in names {
                 let _ = writeln!(out, "{name}");
             }
-            Ok(ExitCode::SUCCESS)
-        }
-        Command::RequireToken(Some(required)) => {
-            let home = home_dir().map_err(|m| (1u8, m))?;
-            InferenceTokenPolicy::set_required(required, &home)
-                .map_err(|e| (1u8, e.to_string()))?;
-            if required {
-                println!(
-                    "Claudock now requires an inference token to launch subscription profiles; it no longer falls back to their normal login."
-                );
-            } else {
-                println!(
-                    "Claudock no longer requires an inference token; subscription profiles without one launch with their normal login."
-                );
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        Command::RequireToken(None) => {
-            let home = home_dir().map_err(|m| (1u8, m))?;
-            let required =
-                InferenceTokenPolicy::is_required(&home).map_err(|e| (1u8, e.to_string()))?;
-            println!("{}", if required { "on" } else { "off" });
             Ok(ExitCode::SUCCESS)
         }
         Command::Usage { max_age_secs, json } => {
@@ -834,18 +711,6 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
         "launch-bound" => parse_bound_launch_args(&args[1..]),
         "usage" => parse_usage_args(&args[1..]),
         "available" => parse_available_args(&args[1..]),
-        "require-token" => {
-            if args.len() == 2 {
-                match args[1].as_str() {
-                    "on" => Ok(Command::RequireToken(Some(true))),
-                    "off" => Ok(Command::RequireToken(Some(false))),
-                    "status" => Ok(Command::RequireToken(None)),
-                    _ => Err("Unknown command or unexpected arguments.".to_owned()),
-                }
-            } else {
-                Err("Unknown command or unexpected arguments.".to_owned())
-            }
-        }
         "shell" => {
             if args.len() == 2 {
                 match args[1].as_str() {
@@ -871,7 +736,6 @@ fn parse_profile_args(args: &[String]) -> Result<Command, String> {
     match sub {
         "list" if args.len() == 1 => Ok(Command::ProfileList),
         "import-shell" if args.len() == 1 => Ok(Command::ProfileImportShell),
-        "tokens" if args.len() == 1 => Ok(Command::ProfileTokens),
         "add" if args.len() >= 2 => parse_profile_add(&args[1], &args[2..]),
         "rename" if args.len() == 3 => Ok(Command::ProfileRename {
             selector: parse_selector(&args[1])?,
@@ -893,32 +757,6 @@ fn parse_profile_args(args: &[String]) -> Result<Command, String> {
         }),
         "set-credit" if args.len() != 3 => Err(
             "profile set-credit takes a profile name and an amount in US dollars: claudock profile set-credit NAME AMOUNT."
-                .to_owned(),
-        ),
-        "set-token" if args.len() == 2 => Ok(Command::ProfileSetToken {
-            selector: parse_selector(&args[1])?,
-            expires: None,
-        }),
-        "set-token" if args.len() == 4 && args[2] == "--expires" => Ok(Command::ProfileSetToken {
-            selector: parse_selector(&args[1])?,
-            expires: Some(parse_expiry(&args[3])?),
-        }),
-        "set-token" if args.len() > 2 => Err(
-            "The token is read from standard input, never from arguments: claudock profile set-token NAME [--expires ISO8601_DATE]."
-                .to_owned(),
-        ),
-        "clear-token" if args.len() == 2 => Ok(Command::ProfileClearToken {
-            selector: parse_selector(&args[1])?,
-        }),
-        "clear-token" if args.len() > 2 => Err(
-            "profile clear-token takes only a profile name: claudock profile clear-token NAME."
-                .to_owned(),
-        ),
-        "setup-token" if args.len() == 2 => Ok(Command::ProfileSetupToken {
-            selector: parse_selector(&args[1])?,
-        }),
-        "setup-token" if args.len() > 2 => Err(
-            "profile setup-token takes only a profile name: claudock profile setup-token NAME."
                 .to_owned(),
         ),
         "login" if args.len() == 2 => Ok(Command::ProfileLogin {
@@ -1158,28 +996,10 @@ fn parse_set_endpoint(selector_raw: &str, options: &[String]) -> Result<Command,
     })
 }
 
-fn parse_expiry(raw: &str) -> Result<DateTime<Utc>, String> {
-    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
-        let utc = dt.with_timezone(&Utc);
-        if utc.timestamp() > 0 || (utc.timestamp() == 0 && utc.timestamp_subsec_nanos() > 0) {
-            return Ok(utc);
-        }
-    }
-    if let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-        && let Some(ndt) = date.and_hms_opt(0, 0, 0)
-    {
-        let utc = DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc);
-        if utc.timestamp() > 0 {
-            return Ok(utc);
-        }
-    }
-    Err("--expires needs an ISO 8601 date, such as 2026-12-31 or 2026-12-31T23:59:59Z.".to_owned())
-}
-
 fn reject_credential_arg(value: &str) -> Result<(), String> {
     if value.to_ascii_lowercase().starts_with("sk-ant-") {
         return Err(
-            "That looks like a Claude key or token, not a profile name. Keys and tokens are read from standard input, never from arguments."
+            "That looks like a Claude key or token, not a profile name. Keys are read from standard input, never from arguments."
                 .to_owned(),
         );
     }
@@ -1306,61 +1126,6 @@ fn resolve_profile(selector: &str, home: &Path) -> Result<Profile, (u8, String)>
         )),
         Err(err) => Err((1u8, err.to_string())),
     }
-}
-
-fn resolve_token_profile(selector: &str, home: &Path) -> Result<Profile, (u8, String)> {
-    let profile = resolve_profile(selector, home)?;
-    match profile.auth_kind {
-        ProfileAuthKind::Subscription => {}
-        ProfileAuthKind::ApiKey => {
-            return Err((
-                1u8,
-                format!(
-                    "'{}' uses a Console API key. Inference tokens are only for Claude subscription profiles.",
-                    profile.name()
-                ),
-            ));
-        }
-        ProfileAuthKind::ConsoleLogin => {
-            return Err((
-                1u8,
-                format!(
-                    "'{}' signs in to an Anthropic Console account. Inference tokens are only for Claude subscription profiles.",
-                    profile.name()
-                ),
-            ));
-        }
-        ProfileAuthKind::Endpoint => {
-            return Err((
-                1u8,
-                format!(
-                    "'{}' uses a third-party endpoint with its own key. Inference tokens are only for Claude subscription profiles.",
-                    profile.name()
-                ),
-            ));
-        }
-        ProfileAuthKind::Vertex => {
-            return Err((
-                2u8,
-                "Vertex uses Google Application Default Credentials, not an inference token. Run 'claudock help' for usage."
-                    .to_owned(),
-            ));
-        }
-        ProfileAuthKind::Codex => {
-            return Err((
-                1u8,
-                "Inference tokens are only for Claude subscription profiles.".to_owned(),
-            ));
-        }
-    }
-    if profile.discovery_note.is_some() || profile.is_vertex || profile.config_directory.is_empty()
-    {
-        return Err((
-            1u8,
-            "Choose a supported Claude subscription profile.".to_owned(),
-        ));
-    }
-    Ok(profile)
 }
 
 fn print_leftovers(profile: &Profile, home: &Path) {
@@ -1712,22 +1477,13 @@ fn run_usage(home: &Path, max_age: Duration, as_json: bool) -> Result<ExitCode, 
                 }
             }
             UsageResult::Cached(reading, reason) => {
-                let has_inference_token = AccountAvailability::needs_sign_in(&reason)
-                    && MintTokenStore::has_usable_token(profile, home, Utc::now());
-                let note = if has_inference_token {
-                    format!(
-                        "inference token active; sign in to refresh quota; showing reading from {}.",
-                        age_text(reading.snapshot.fetched_at)
-                    )
-                } else {
-                    format!(
-                        "{}; showing reading from {}.",
-                        stale_reason(&reason),
-                        age_text(reading.snapshot.fetched_at)
-                    )
-                };
+                let note = format!(
+                    "{}; showing reading from {}.",
+                    stale_reason(&reason),
+                    age_text(reading.snapshot.fetched_at)
+                );
                 if as_json {
-                    let mut row = json!({
+                    json_rows.push(json!({
                         "profile": name,
                         "command": profile.command,
                         "status": "cached",
@@ -1736,11 +1492,7 @@ fn run_usage(home: &Path, max_age: Duration, as_json: bool) -> Result<ExitCode, 
                         "reading": reading,
                         "note": note,
                         "errorCode": reason.code(),
-                    });
-                    if has_inference_token {
-                        row["hasInferenceToken"] = json!(true);
-                    }
-                    json_rows.push(row);
+                    }));
                 } else {
                     write_error(&format!("{}: {note}", field(&name)));
                     for window in &reading.snapshot.windows {
@@ -1757,35 +1509,17 @@ fn run_usage(home: &Path, max_age: Duration, as_json: bool) -> Result<ExitCode, 
                 }
             }
             UsageResult::Failed(error) => {
-                let has_inference_token = AccountAvailability::needs_sign_in(&error)
-                    && MintTokenStore::has_usable_token(profile, home, Utc::now());
-                if has_inference_token {
-                    let note = "inference token active (usable with claudock run); sign in to monitor subscription quota.";
-                    if as_json {
-                        json_rows.push(json!({
-                            "profile": name,
-                            "command": profile.command,
-                            "status": "skipped",
-                            "hasInferenceToken": true,
-                            "note": note,
-                            "errorCode": error.code(),
-                        }));
-                    } else {
-                        write_error(&format!("{}: {note}", field(&name)));
-                    }
+                failed = true;
+                if as_json {
+                    json_rows.push(json!({
+                        "profile": name,
+                        "command": profile.command,
+                        "status": "failed",
+                        "errorCode": error.code(),
+                        "error": error.to_string(),
+                    }));
                 } else {
-                    failed = true;
-                    if as_json {
-                        json_rows.push(json!({
-                            "profile": name,
-                            "command": profile.command,
-                            "status": "failed",
-                            "errorCode": error.code(),
-                            "error": error.to_string(),
-                        }));
-                    } else {
-                        write_error(&format!("{}: {error}", field(&name)));
-                    }
+                    write_error(&format!("{}: {error}", field(&name)));
                 }
             }
         }
@@ -1897,50 +1631,25 @@ fn run_available(
         }
 
         let result = fetcher.reading(profile, max_age, |p| subscription_reading(p, home));
-        let (reading, error, has_inference_token) = match result {
-            UsageResult::Current(r) => (r, None, false),
+        let (reading, error) = match result {
+            UsageResult::Current(r) => (r, None),
             UsageResult::Cached(r, reason) => {
-                let has_token = AccountAvailability::needs_sign_in(&reason)
-                    && MintTokenStore::has_usable_token(profile, home, now);
-                if has_token {
-                    write_error(&format!(
-                        "{}: not listed; inference token active (usable with claudock run), no live subscription quota to compare.",
-                        field(&name)
-                    ));
-                } else {
-                    write_error(&format!(
-                        "{}: {}; using reading from {}.",
-                        field(&name),
-                        stale_reason(&reason),
-                        age_text(r.snapshot.fetched_at)
-                    ));
-                }
-                (r, Some(reason), has_token)
+                write_error(&format!(
+                    "{}: {}; using reading from {}.",
+                    field(&name),
+                    stale_reason(&reason),
+                    age_text(r.snapshot.fetched_at)
+                ));
+                (r, Some(reason))
             }
             UsageResult::Failed(err) => {
-                if AccountAvailability::needs_sign_in(&err)
-                    && MintTokenStore::has_usable_token(profile, home, now)
-                {
-                    write_error(&format!(
-                        "{}: not listed; inference token active (usable with claudock run), no live subscription quota to compare.",
-                        field(&name)
-                    ));
-                } else {
-                    write_error(&format!("{}: not listed; {err}", field(&name)));
-                }
+                write_error(&format!("{}: not listed; {err}", field(&name)));
                 continue;
             }
         };
 
-        let status = AccountAvailability::classify_with_options(
-            profile,
-            Some(&reading.snapshot),
-            error.as_ref(),
-            None,
-            false,
-            has_inference_token,
-            now,
-        );
+        let status =
+            AccountAvailability::classify(profile, Some(&reading.snapshot), error.as_ref(), now);
         let Some(headroom) = reading.snapshot.headroom(now) else {
             continue;
         };
@@ -2144,7 +1853,6 @@ fn launch_profile(
     profile: &Profile,
     arguments: &[String],
     sign_in: bool,
-    notice: Option<&str>,
     allow_cross_provider_resume: bool,
     home: &Path,
 ) -> Result<ExitCode, (u8, String)> {
@@ -2280,36 +1988,11 @@ fn launch_profile(
     let mut environment =
         LaunchCommand::environment(profile, &inherited).map_err(|e| (1u8, e.to_string()))?;
 
-    let credential =
-        InferenceTokenPolicy::launch_credential(profile, arguments, sign_in, home, Utc::now())
-            .map_err(|err| match err {
-                InferenceTokenPolicyError::MintToken(MintTokenError::TokenExpired) => (
-                    1u8,
-                    format!(
-                        "The inference token saved for '{}' has expired. Make a new one: claudock profile setup-token {}, then pbpaste | claudock profile set-token {}.",
-                        profile.name(),
-                        profile.name(),
-                        profile.name()
-                    ),
-                ),
-                InferenceTokenPolicyError::MintToken(
-                    MintTokenError::AccountMismatch | MintTokenError::AccountChanged,
-                ) => (
-                    1u8,
-                    format!(
-                        "{}'s saved inference token belongs to a different account than its current Claude login. Sign in with the token's account: claudock profile login {} — or make a new token: claudock profile setup-token {}, then pbpaste | claudock profile set-token {}.",
-                        profile.name(),
-                        profile.name(),
-                        profile.name(),
-                        profile.name()
-                    ),
-                ),
-                other => (1u8, other.to_string()),
-            })?;
+    let credential = LaunchCredential::for_profile(profile, sign_in);
 
     let mut counted = false;
     match credential {
-        LaunchCredential::ConsoleAPIKey => {
+        LaunchCredential::ApiKey => {
             let key = APIKeyStore::environment_key(profile, home)
                 .map_err(|e| (1u8, e.to_string()))?
                 .ok_or_else(|| {
@@ -2368,9 +2051,6 @@ fn launch_profile(
                 })?;
             environment = EndpointLaunch::environment(&environment, endpoint, &key);
         }
-        LaunchCredential::InferenceToken(token) => {
-            environment.insert("CLAUDE_CODE_OAUTH_TOKEN".to_owned(), token);
-        }
         LaunchCredential::ProfileLogin | LaunchCredential::Codex => {}
     }
 
@@ -2380,10 +2060,6 @@ fn launch_profile(
         }
     }
 
-    if let Some(msg) = notice {
-        let mut err = io::stderr().lock();
-        let _ = writeln!(err, "{}", field(msg));
-    }
     let _ = io::stdout().flush();
 
     if counted {
@@ -2470,10 +2146,6 @@ Usage:
   claudock profile set-key NAME
   claudock profile set-endpoint NAME [--endpoint URL] [--model MODEL] [--behaves-as CATALOG_MODEL|none]
   claudock profile set-credit NAME AMOUNT
-  claudock profile set-token NAME [--expires ISO8601_DATE]
-  claudock profile setup-token NAME
-  claudock profile tokens
-  claudock profile clear-token NAME
   claudock profile rename NAME NEWNAME
   claudock profile remove NAME
   claudock profile login NAME [--console]
@@ -2484,9 +2156,8 @@ Usage:
   claudock launch-bound PROFILE_ID SERVICE_NAME (run|login) [-- CLAUDE_ARGS...]
   claudock usage [--max-age SECONDS | --fresh] [--json]
   claudock available [--names] [--max-age SECONDS | --fresh]
-  claudock require-token on|off|status
   claudock shell enable|disable|status|profile-names
   claudock version
 
-Keys and tokens are read from standard input, never from arguments.
+Keys are read from standard input, never from arguments.
 Removal keeps Claude data and credentials, listing any retained Keychain items.";

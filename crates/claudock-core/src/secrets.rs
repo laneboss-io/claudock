@@ -1,10 +1,8 @@
 use crate::credentials::CREDENTIAL_SIZE_LIMIT;
-use crate::oauth::valid_token;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 use crate::profile::hex_lower;
 use crate::profile::{Profile, ProfileAuthKind, ProfileStore, valid_path};
 use crate::shell_quote;
-use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -726,973 +724,6 @@ fn check_plaintext_console_login(config_dir: &str) -> Result<bool, ConsoleLoginE
 }
 
 // ---------------------------------------------------------------------------
-// Inference / Mint Tokens (`Sources/UsageCore/MintToken.swift`)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MintTokenError {
-    UnsupportedProfile,
-    LoginRequired,
-    InvalidCode,
-    StateMismatch,
-    InvalidResponse,
-    AccountMismatch,
-    AccountChanged,
-    IdentityUnavailable,
-    Network,
-    ExchangeFailed,
-    KeychainUnavailable,
-    KeychainWriteFailed,
-    KeychainDeleteFailed,
-    TokenTooLarge,
-    InvalidToken,
-    InvalidExpiry,
-    TokenExpired,
-}
-
-impl MintTokenError {
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::UnsupportedProfile => "unsupported_profile",
-            Self::LoginRequired => "login_required",
-            Self::InvalidCode => "invalid_code",
-            Self::StateMismatch => "state_mismatch",
-            Self::InvalidResponse => "invalid_response",
-            Self::AccountMismatch => "account_mismatch",
-            Self::AccountChanged => "account_changed",
-            Self::IdentityUnavailable => "identity_unavailable",
-            Self::Network => "network",
-            Self::ExchangeFailed => "exchange_failed",
-            Self::KeychainUnavailable => "keychain_unavailable",
-            Self::KeychainWriteFailed => "keychain_write_failed",
-            Self::KeychainDeleteFailed => "keychain_delete_failed",
-            Self::TokenTooLarge => "token_too_large",
-            Self::InvalidToken => "invalid_token",
-            Self::InvalidExpiry => "invalid_expiry",
-            Self::TokenExpired => "token_expired",
-        }
-    }
-}
-
-impl fmt::Display for MintTokenError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnsupportedProfile => f.write_str("Choose a supported Claude subscription profile."),
-            Self::LoginRequired => f.write_str(
-                "Sign in to this profile with Claude Code first, then create its inference token.",
-            ),
-            Self::InvalidCode => {
-                f.write_str("Paste the complete authorization code, including its #state suffix.")
-            }
-            Self::StateMismatch => f.write_str(
-                "This code belongs to a different sign-in attempt. Open the browser again and use the new code.",
-            ),
-            Self::InvalidResponse => f.write_str(
-                "The inference token or its saved information is invalid. Replace the token or restart browser authorization.",
-            ),
-            Self::AccountMismatch => f.write_str(
-                "The account information does not match this profile. Use the matching account or replace its token.",
-            ),
-            Self::AccountChanged => f.write_str(
-                "This profile's login changed while saving its token. Try again with the current account.",
-            ),
-            Self::IdentityUnavailable => f.write_str(
-                "Claude did not return a verifiable account identity. Keep using the normal Claude Code login.",
-            ),
-            Self::Network => f.write_str(
-                "Could not complete authorization with Claude. Open the browser again to retry.",
-            ),
-            Self::ExchangeFailed => f.write_str(
-                "Claude rejected this authorization. Open the browser again and use a fresh code.",
-            ),
-            Self::KeychainUnavailable => f.write_str(
-                "The inference token's Keychain item is unavailable. Unlock your Mac and try again.",
-            ),
-            Self::KeychainWriteFailed => f.write_str(
-                "The inference token could not be saved and verified in Keychain. Your existing Claude login was preserved.",
-            ),
-            Self::KeychainDeleteFailed => f.write_str(
-                "The inference token could not be deleted from Keychain. Unlock your Mac and try again.",
-            ),
-            Self::TokenTooLarge => f.write_str(
-                "This token exceeds the supported secure storage size. Your existing Claude login was preserved.",
-            ),
-            Self::InvalidToken => f.write_str(
-                "Paste the raw sk-ant-oat01- token, or one complete export CLAUDE_CODE_OAUTH_TOKEN assignment. Do not include other commands.",
-            ),
-            Self::InvalidExpiry => f.write_str(
-                "The token expiration date is invalid. Leave it unknown unless you know the actual expiration.",
-            ),
-            Self::TokenExpired => f.write_str(
-                "The imported inference token has expired. Replace it in Manage token.",
-            ),
-        }
-    }
-}
-
-impl std::error::Error for MintTokenError {}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MintAccountIdentity {
-    #[serde(rename = "accountUUID")]
-    pub account_uuid: String,
-    #[serde(rename = "organizationUUID")]
-    pub organization_uuid: String,
-}
-
-impl MintAccountIdentity {
-    pub fn new(account_uuid: &str, organization_uuid: &str) -> Result<Self, MintTokenError> {
-        let account =
-            Uuid::parse_str(account_uuid).map_err(|_| MintTokenError::IdentityUnavailable)?;
-        let org =
-            Uuid::parse_str(organization_uuid).map_err(|_| MintTokenError::IdentityUnavailable)?;
-        Ok(Self {
-            account_uuid: account.to_string().to_lowercase(),
-            organization_uuid: org.to_string().to_lowercase(),
-        })
-    }
-
-    pub fn cached(profile: &Profile, home: impl AsRef<Path>) -> Result<Self, MintTokenError> {
-        let path = claude_state_path(profile, home.as_ref());
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(&path)
-            .map_err(|_| MintTokenError::LoginRequired)?;
-        let meta = file.metadata().map_err(|_| MintTokenError::LoginRequired)?;
-        if !meta.is_file() || meta.len() > MAXIMUM_CLAUDE_STATE_BYTES {
-            return Err(MintTokenError::LoginRequired);
-        }
-        let mut data = Vec::with_capacity((meta.len() as usize).min(65_536));
-        file.take(MAXIMUM_CLAUDE_STATE_BYTES + 1)
-            .read_to_end(&mut data)
-            .map_err(|_| MintTokenError::LoginRequired)?;
-        if data.len() as u64 > MAXIMUM_CLAUDE_STATE_BYTES {
-            return Err(MintTokenError::LoginRequired);
-        }
-        let root: Value =
-            serde_json::from_slice(&data).map_err(|_| MintTokenError::LoginRequired)?;
-        let account = root
-            .get("oauthAccount")
-            .and_then(Value::as_object)
-            .ok_or(MintTokenError::LoginRequired)?;
-        let acct_id = account
-            .get("accountUuid")
-            .and_then(Value::as_str)
-            .ok_or(MintTokenError::LoginRequired)?;
-        let org_id = account
-            .get("organizationUuid")
-            .and_then(Value::as_str)
-            .ok_or(MintTokenError::LoginRequired)?;
-        Self::new(acct_id, org_id).map_err(|_| MintTokenError::LoginRequired)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum MintTokenProvenance {
-    Browser,
-    Pasted,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct MintToken {
-    access_token: String,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub provenance: MintTokenProvenance,
-    pub identity: Option<MintAccountIdentity>,
-}
-
-impl fmt::Debug for MintToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MintToken")
-            .field("access_token", &"<redacted>")
-            .field("expires_at", &self.expires_at)
-            .field("provenance", &self.provenance)
-            .field("identity", &self.identity)
-            .finish()
-    }
-}
-
-impl MintToken {
-    pub fn new(
-        access_token: String,
-        expires_at: Option<DateTime<Utc>>,
-        identity: Option<MintAccountIdentity>,
-        provenance: MintTokenProvenance,
-    ) -> Self {
-        Self {
-            access_token,
-            expires_at,
-            provenance,
-            identity,
-        }
-    }
-
-    pub fn access_token(&self) -> &str {
-        &self.access_token
-    }
-
-    pub fn identity_verified(&self) -> bool {
-        self.provenance == MintTokenProvenance::Browser && self.identity.is_some()
-    }
-
-    pub fn parse_imported(
-        raw: &str,
-        expires_at: Option<DateTime<Utc>>,
-        identity: Option<MintAccountIdentity>,
-    ) -> Result<Self, MintTokenError> {
-        if raw.len() > 32_768 {
-            return Err(MintTokenError::TokenTooLarge);
-        }
-        let mut token = raw.trim();
-        static EXPORT_RE: OnceLock<Regex> = OnceLock::new();
-        let export_re = EXPORT_RE.get_or_init(|| {
-            Regex::new(r"^export[ \t]+CLAUDE_CODE_OAUTH_TOKEN=").expect("valid regex")
-        });
-        if let Some(m) = export_re.find(token) {
-            token = &token[m.end()..];
-            if let Some(quote) = token.as_bytes().first().copied()
-                && (quote == b'\'' || quote == b'"')
-            {
-                if token.len() < 2 || token.as_bytes().last().copied() != Some(quote) {
-                    return Err(MintTokenError::InvalidToken);
-                }
-                token = &token[1..token.len() - 1];
-            }
-        }
-        if !Self::valid_imported_token(token) {
-            return Err(MintTokenError::InvalidToken);
-        }
-        if let Some(expiry) = expires_at
-            && (expiry.timestamp() < 0
-                || (expiry.timestamp() == 0 && expiry.timestamp_subsec_nanos() == 0))
-        {
-            return Err(MintTokenError::InvalidExpiry);
-        }
-        Ok(Self {
-            access_token: token.to_owned(),
-            expires_at,
-            provenance: MintTokenProvenance::Pasted,
-            identity,
-        })
-    }
-
-    pub fn valid_imported_token(token: &str) -> bool {
-        let prefix = "sk-ant-oat01-";
-        token.starts_with(prefix)
-            && token.len() > prefix.len()
-            && token.len() <= 16_384
-            && token.bytes().all(|b| {
-                b.is_ascii_alphanumeric()
-                    || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
-            })
-    }
-
-    pub fn parse_response(
-        data: &[u8],
-        now: DateTime<Utc>,
-        expected: &MintAccountIdentity,
-    ) -> Result<Self, MintTokenError> {
-        if data.len() > 131_072 {
-            return Err(MintTokenError::InvalidResponse);
-        }
-        let root: Value =
-            serde_json::from_slice(data).map_err(|_| MintTokenError::InvalidResponse)?;
-        let obj = root.as_object().ok_or(MintTokenError::InvalidResponse)?;
-        let access = obj
-            .get("access_token")
-            .and_then(Value::as_str)
-            .filter(|s| valid_token(s))
-            .ok_or(MintTokenError::InvalidResponse)?;
-        let expiry_secs = match obj.get("expires_in") {
-            Some(Value::Number(n)) => n
-                .as_f64()
-                .filter(|v| v.is_finite() && *v > 0.0 && *v <= 315_360_000.0)
-                .ok_or(MintTokenError::InvalidResponse)?,
-            _ => return Err(MintTokenError::InvalidResponse),
-        };
-        let scope = obj
-            .get("scope")
-            .and_then(Value::as_str)
-            .ok_or(MintTokenError::InvalidResponse)?;
-        let scopes: std::collections::HashSet<&str> = scope.split_whitespace().collect();
-        if scopes.len() != 1 || !scopes.contains("user:inference") {
-            return Err(MintTokenError::InvalidResponse);
-        }
-        if let Some(kind) = obj.get("token_type")
-            && !kind
-                .as_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case("bearer"))
-        {
-            return Err(MintTokenError::InvalidResponse);
-        }
-        let account_id = obj
-            .get("account")
-            .and_then(Value::as_object)
-            .and_then(|a| a.get("uuid"))
-            .and_then(Value::as_str)
-            .ok_or(MintTokenError::IdentityUnavailable)?;
-        let org_id = obj
-            .get("organization")
-            .and_then(Value::as_object)
-            .and_then(|o| o.get("uuid"))
-            .and_then(Value::as_str)
-            .ok_or(MintTokenError::IdentityUnavailable)?;
-        let identity = MintAccountIdentity::new(account_id, org_id)?;
-        if identity != *expected {
-            return Err(MintTokenError::AccountMismatch);
-        }
-        let whole_secs = expiry_secs.trunc() as i64;
-        let sub_nanos = ((expiry_secs - whole_secs as f64) * 1e9).round() as i64;
-        let expires_at =
-            now + chrono::Duration::seconds(whole_secs) + chrono::Duration::nanoseconds(sub_nanos);
-        Ok(Self::new(
-            access.to_owned(),
-            Some(expires_at),
-            Some(identity),
-            MintTokenProvenance::Browser,
-        ))
-    }
-}
-
-/// Separate browser PKCE authorization flow for a 1-year `user:inference` token.
-/// Never rotates or overwrites usage OAuth credentials.
-#[derive(Clone)]
-pub struct MintTokenFlow {
-    profile: Profile,
-    expected_identity: MintAccountIdentity,
-    verifier: String,
-    state: String,
-}
-
-impl fmt::Debug for MintTokenFlow {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MintTokenFlow")
-            .field("profile", &self.profile.command)
-            .field("expected_identity", &self.expected_identity)
-            .field("verifier", &"<redacted>")
-            .field("state", &"<redacted>")
-            .finish()
-    }
-}
-
-impl MintTokenFlow {
-    pub const CLIENT_ID: &'static str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
-    pub const REDIRECT_URI: &'static str = "https://platform.claude.com/oauth/code/callback";
-    pub const AUTHORIZE_URL: &'static str = "https://claude.com/cai/oauth/authorize";
-    pub const TOKEN_LIFETIME_SECS: u64 = 31_536_000;
-
-    pub fn start(profile: Profile, home: impl AsRef<Path>) -> Result<Self, MintTokenError> {
-        MintTokenStore::validate_profile(&profile)?;
-        let expected_identity = MintAccountIdentity::cached(&profile, home)?;
-        let verifier = random_base64url(32)?;
-        let state = random_base64url(32)?;
-        Ok(Self {
-            profile,
-            expected_identity,
-            verifier,
-            state,
-        })
-    }
-
-    pub fn from_parts(
-        profile: Profile,
-        expected_identity: MintAccountIdentity,
-        verifier: String,
-        state: String,
-    ) -> Self {
-        Self {
-            profile,
-            expected_identity,
-            verifier,
-            state,
-        }
-    }
-
-    pub fn profile(&self) -> &Profile {
-        &self.profile
-    }
-
-    pub fn state(&self) -> &str {
-        &self.state
-    }
-
-    pub fn verifier(&self) -> &str {
-        &self.verifier
-    }
-
-    pub fn authorization_url(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(self.verifier.as_bytes());
-        let challenge = base64url_encode(&digest);
-        let url = reqwest::Url::parse_with_params(
-            Self::AUTHORIZE_URL,
-            &[
-                ("code", "true"),
-                ("client_id", Self::CLIENT_ID),
-                ("response_type", "code"),
-                ("redirect_uri", Self::REDIRECT_URI),
-                ("scope", "user:inference"),
-                ("code_challenge", challenge.as_str()),
-                ("code_challenge_method", "S256"),
-                ("state", self.state.as_str()),
-            ],
-        )
-        .expect("static authorization URL is valid");
-        url.into()
-    }
-
-    pub fn token_endpoint() -> Result<String, MintTokenError> {
-        #[cfg(feature = "test-endpoints")]
-        {
-            let value = env::var("CLAUDOCK_TEST_MINT_TOKEN_ENDPOINT")
-                .unwrap_or_else(|_| "http://127.0.0.1:9/v1/oauth/token".to_owned());
-            let url = reqwest::Url::parse(&value).map_err(|_| MintTokenError::Network)?;
-            if url.scheme() != "http" || url.host_str() != Some("127.0.0.1") {
-                return Err(MintTokenError::Network);
-            }
-            Ok(value)
-        }
-        #[cfg(not(feature = "test-endpoints"))]
-        {
-            Ok("https://platform.claude.com/v1/oauth/token".to_owned())
-        }
-    }
-
-    pub fn build_exchange_payload(&self, pasted_code: &str) -> Result<Value, MintTokenError> {
-        let trimmed = pasted_code.trim();
-        let parts: Vec<&str> = trimmed.split('#').collect();
-        if parts.len() != 2
-            || parts[0].is_empty()
-            || parts[0].len() > 4096
-            || !parts[0].bytes().all(|b| (0x21..=0x7E).contains(&b))
-        {
-            return Err(MintTokenError::InvalidCode);
-        }
-        if parts[1] != self.state {
-            return Err(MintTokenError::StateMismatch);
-        }
-        Ok(serde_json::json!({
-            "grant_type": "authorization_code",
-            "code": parts[0],
-            "redirect_uri": Self::REDIRECT_URI,
-            "client_id": Self::CLIENT_ID,
-            "code_verifier": self.verifier,
-            "state": self.state,
-            "expires_in": Self::TOKEN_LIFETIME_SECS,
-        }))
-    }
-
-    pub fn finish(
-        &self,
-        pasted_code: &str,
-        home: impl AsRef<Path>,
-    ) -> Result<MintToken, MintTokenError> {
-        let home = home.as_ref();
-        self.finish_with(
-            pasted_code,
-            |p| MintAccountIdentity::cached(p, home),
-            Self::exchange,
-            |token, p| MintTokenStore::save(token, p, home),
-            Utc::now(),
-        )
-    }
-
-    pub fn finish_with<I, T, S>(
-        &self,
-        pasted_code: &str,
-        mut current_identity: I,
-        transport: T,
-        save: S,
-        now: DateTime<Utc>,
-    ) -> Result<MintToken, MintTokenError>
-    where
-        I: FnMut(&Profile) -> Result<MintAccountIdentity, MintTokenError>,
-        T: FnOnce(&Value) -> Result<(Vec<u8>, u16), MintTokenError>,
-        S: FnOnce(&MintToken, &Profile) -> Result<(), MintTokenError>,
-    {
-        MintTokenStore::validate_profile(&self.profile)?;
-        if current_identity(&self.profile)? != self.expected_identity {
-            return Err(MintTokenError::AccountChanged);
-        }
-        let payload = self.build_exchange_payload(pasted_code)?;
-        let (data, status) = transport(&payload)?;
-        if status != 200 {
-            return Err(MintTokenError::ExchangeFailed);
-        }
-        let token = MintToken::parse_response(&data, now, &self.expected_identity)?;
-        if current_identity(&self.profile)? != self.expected_identity {
-            return Err(MintTokenError::AccountChanged);
-        }
-        save(&token, &self.profile)?;
-        Ok(token)
-    }
-
-    fn exchange(payload: &Value) -> Result<(Vec<u8>, u16), MintTokenError> {
-        let endpoint = Self::token_endpoint()?;
-        let builder = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none());
-        #[cfg(feature = "test-endpoints")]
-        let builder = builder.no_proxy();
-        let client = builder.build().map_err(|_| MintTokenError::Network)?;
-
-        let response = client
-            .post(endpoint)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .json(payload)
-            .send()
-            .map_err(|_| MintTokenError::Network)?;
-        let status = response.status().as_u16();
-        let mut data = Vec::new();
-        response
-            .take(131_073)
-            .read_to_end(&mut data)
-            .map_err(|_| MintTokenError::Network)?;
-        if data.len() > 131_072 {
-            return Err(MintTokenError::InvalidResponse);
-        }
-        Ok((data, status))
-    }
-}
-
-fn random_base64url(len: usize) -> Result<String, MintTokenError> {
-    let mut bytes = vec![0u8; len];
-    let mut urandom =
-        fs::File::open("/dev/urandom").map_err(|_| MintTokenError::InvalidResponse)?;
-    urandom
-        .read_exact(&mut bytes)
-        .map_err(|_| MintTokenError::InvalidResponse)?;
-    Ok(base64url_encode(&bytes))
-}
-
-fn base64url_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
-        let triple = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        }
-    }
-    out
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MintTokenStatus {
-    NotConfigured,
-    Active { expires_at: DateTime<Utc> },
-    Expired { expires_at: DateTime<Utc> },
-    Imported { expires_at: Option<DateTime<Utc>> },
-}
-
-impl MintTokenStatus {
-    /// Returns `true` when the saved inference token is usable for launching Claude Code
-    /// (`Active` browser-minted token or non-expired `Imported` pasted token).
-    pub fn is_usable(&self) -> bool {
-        matches!(self, Self::Active { .. } | Self::Imported { .. })
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredMintToken {
-    version: u32,
-    #[serde(rename = "accessToken")]
-    access_token: String,
-    #[serde(default, rename = "expiresAt", skip_serializing_if = "Option::is_none")]
-    expires_at: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    identity: Option<MintAccountIdentity>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    provenance: Option<MintTokenProvenance>,
-}
-
-pub struct MintTokenStore;
-
-impl MintTokenStore {
-    pub fn service_name(profile: &Profile) -> String {
-        ProfileStore::namespaced_service("Claudock-inference-", profile)
-    }
-
-    pub fn validate_profile(profile: &Profile) -> Result<(), MintTokenError> {
-        if profile.auth_kind == ProfileAuthKind::Subscription
-            && !profile.is_vertex
-            && profile.discovery_note.is_none()
-            && profile.config_directory.starts_with('/')
-            && !profile.config_directory.as_bytes().contains(&0)
-        {
-            Ok(())
-        } else {
-            Err(MintTokenError::UnsupportedProfile)
-        }
-    }
-
-    pub fn read(
-        profile: &Profile,
-        home: impl AsRef<Path>,
-    ) -> Result<Option<MintToken>, MintTokenError> {
-        Self::validate_profile(profile)?;
-        let service = Self::service_name(profile);
-        let backend = resolve_secret_backend(home.as_ref())
-            .map_err(|_| MintTokenError::KeychainUnavailable)?;
-        let Some(raw) = backend
-            .read(&service)
-            .map_err(|_| MintTokenError::KeychainUnavailable)?
-        else {
-            return Ok(None);
-        };
-        let token = Self::decode(&raw)?;
-        if token.provenance == MintTokenProvenance::Browser {
-            let current = MintAccountIdentity::cached(profile, home.as_ref())?;
-            if token.identity.as_ref() != Some(&current) {
-                return Err(MintTokenError::AccountMismatch);
-            }
-        } else if let Some(local_binding) = &token.identity
-            && let Ok(current) = MintAccountIdentity::cached(profile, home.as_ref())
-            && current != *local_binding
-        {
-            return Err(MintTokenError::AccountMismatch);
-        }
-        Ok(Some(token))
-    }
-
-    pub fn status(
-        profile: &Profile,
-        home: impl AsRef<Path>,
-        now: DateTime<Utc>,
-    ) -> Result<MintTokenStatus, MintTokenError> {
-        let Some(token) = Self::read(profile, home)? else {
-            return Ok(MintTokenStatus::NotConfigured);
-        };
-        Ok(Self::classify_status(&token, now))
-    }
-
-    /// Returns `true` iff `profile` has an `Active` or non-expired `Imported` inference token.
-    /// Missing, expired, mismatched, unsupported, or unreadable tokens return `false`.
-    pub fn has_usable_token(profile: &Profile, home: impl AsRef<Path>, now: DateTime<Utc>) -> bool {
-        Self::status(profile, home, now)
-            .map(|status| status.is_usable())
-            .unwrap_or(false)
-    }
-
-    pub fn classify_status(token: &MintToken, now: DateTime<Utc>) -> MintTokenStatus {
-        if let Some(expiry) = token.expires_at
-            && expiry <= now
-        {
-            return MintTokenStatus::Expired { expires_at: expiry };
-        }
-        if token.provenance == MintTokenProvenance::Pasted {
-            return MintTokenStatus::Imported {
-                expires_at: token.expires_at,
-            };
-        }
-        match token.expires_at {
-            Some(expiry) => MintTokenStatus::Active { expires_at: expiry },
-            None => MintTokenStatus::NotConfigured,
-        }
-    }
-
-    /// Reads token for launch (`InferenceCredential.environmentToken` in Swift).
-    /// Returns `Ok(None)` when absent or when a browser token has expired; returns
-    /// `Err(TokenExpired)` when a pasted token has expired.
-    pub fn read_for_launch(
-        profile: &Profile,
-        home: impl AsRef<Path>,
-        now: DateTime<Utc>,
-    ) -> Result<Option<String>, MintTokenError> {
-        Self::validate_profile(profile)?;
-        let Some(token) = Self::read(profile, home)? else {
-            return Ok(None);
-        };
-        if let Some(expiry) = token.expires_at
-            && expiry <= now
-        {
-            if token.provenance == MintTokenProvenance::Pasted {
-                return Err(MintTokenError::TokenExpired);
-            }
-            return Ok(None);
-        }
-        if token.expires_at.is_none() && token.provenance != MintTokenProvenance::Pasted {
-            return Err(MintTokenError::InvalidResponse);
-        }
-        Ok(Some(token.access_token))
-    }
-
-    /// CLI status tuple `(status_label, expires_utc)` matching `ClaudockCLI.tokenStatus`.
-    /// Never contains token material.
-    pub fn cli_status(
-        profile: &Profile,
-        home: impl AsRef<Path>,
-        now: DateTime<Utc>,
-    ) -> (&'static str, String) {
-        if profile.auth_kind != ProfileAuthKind::Subscription
-            || profile.discovery_note.is_some()
-            || profile.is_vertex
-            || profile.config_directory.is_empty()
-        {
-            return ("n/a", "-".to_owned());
-        }
-        match Self::status(profile, home, now) {
-            Ok(MintTokenStatus::NotConfigured) => ("none", "-".to_owned()),
-            Ok(MintTokenStatus::Active { expires_at }) => (
-                "active",
-                expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            ),
-            Ok(MintTokenStatus::Expired { expires_at }) => (
-                "expired",
-                expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            ),
-            Ok(MintTokenStatus::Imported { expires_at }) => (
-                "pasted-unverified",
-                expires_at.map_or_else(
-                    || "unknown".to_owned(),
-                    |dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                ),
-            ),
-            Err(_) => ("unavailable", "-".to_owned()),
-        }
-    }
-
-    pub fn import_token(
-        raw: &str,
-        profile: &Profile,
-        expires_at: Option<DateTime<Utc>>,
-        home: impl AsRef<Path>,
-    ) -> Result<MintToken, MintTokenError> {
-        Self::validate_profile(profile)?;
-        let parsed = MintToken::parse_imported(raw, expires_at, None)?;
-        let identity = MintAccountIdentity::cached(profile, home.as_ref()).ok();
-        let token = MintToken::new(
-            parsed.access_token,
-            parsed.expires_at,
-            identity,
-            MintTokenProvenance::Pasted,
-        );
-        Self::save(&token, profile, home)?;
-        Ok(token)
-    }
-
-    pub fn save(
-        token: &MintToken,
-        profile: &Profile,
-        home: impl AsRef<Path>,
-    ) -> Result<(), MintTokenError> {
-        Self::validate_profile(profile)?;
-        verify_local_binding(token, profile, home.as_ref())?;
-        let data = Self::encode(token)?;
-        let service = Self::service_name(profile);
-        static SVC_RE: OnceLock<Regex> = OnceLock::new();
-        let svc_re = SVC_RE
-            .get_or_init(|| Regex::new(r"^Claudock-inference-[a-f0-9]{64}$").expect("valid regex"));
-        if !svc_re.is_match(&service) {
-            return Err(MintTokenError::KeychainWriteFailed);
-        }
-        if data.len() > 2016 {
-            return Err(MintTokenError::TokenTooLarge);
-        }
-        let backend = resolve_secret_backend(home.as_ref())
-            .map_err(|_| MintTokenError::KeychainWriteFailed)?;
-        let _guard = keychain_write_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        verify_local_binding(token, profile, home.as_ref())?;
-        backend.write(&service, &data).map_err(|e| match e {
-            BackendError::TooLarge => MintTokenError::TokenTooLarge,
-            _ => MintTokenError::KeychainWriteFailed,
-        })?;
-        let readback = backend
-            .read(&service)
-            .map_err(|_| MintTokenError::KeychainWriteFailed)?
-            .ok_or(MintTokenError::KeychainWriteFailed)?;
-        let verified = Self::decode(&readback).map_err(|_| MintTokenError::KeychainWriteFailed)?;
-        if verified.access_token != token.access_token
-            || verified.identity != token.identity
-            || verified.provenance != token.provenance
-            || !same_expiry(verified.expires_at, token.expires_at)
-        {
-            return Err(MintTokenError::KeychainWriteFailed);
-        }
-        verify_local_binding(token, profile, home.as_ref())?;
-        Ok(())
-    }
-
-    /// Deletes only `Claudock-inference-<64hex>`. Returns `Ok(true)` if an item existed and was deleted,
-    /// `Ok(false)` if no item existed.
-    pub fn delete(profile: &Profile, home: impl AsRef<Path>) -> Result<bool, MintTokenError> {
-        Self::validate_profile(profile)?;
-        let service = Self::service_name(profile);
-        static SVC_RE: OnceLock<Regex> = OnceLock::new();
-        let svc_re = SVC_RE
-            .get_or_init(|| Regex::new(r"^Claudock-inference-[a-f0-9]{64}$").expect("valid regex"));
-        if !svc_re.is_match(&service) {
-            return Err(MintTokenError::KeychainDeleteFailed);
-        }
-        let backend = resolve_secret_backend(home.as_ref())
-            .map_err(|_| MintTokenError::KeychainUnavailable)?;
-        let _guard = keychain_write_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let deleted = backend.delete(&service).map_err(|e| match e {
-            BackendError::Unavailable => MintTokenError::KeychainUnavailable,
-            _ => MintTokenError::KeychainDeleteFailed,
-        })?;
-        if !deleted {
-            return Ok(false);
-        }
-        if backend.exists(&service).ok() == Some(true) {
-            return Err(MintTokenError::KeychainDeleteFailed);
-        }
-        Ok(true)
-    }
-
-    pub fn encode(token: &MintToken) -> Result<Vec<u8>, MintTokenError> {
-        if !valid_token(&token.access_token) {
-            return Err(MintTokenError::InvalidResponse);
-        }
-        let expires_secs = match token.expires_at {
-            Some(dt) => {
-                let secs = dt.timestamp() as f64 + (dt.timestamp_subsec_nanos() as f64) / 1e9;
-                if !secs.is_finite() || secs <= 0.0 {
-                    return Err(MintTokenError::InvalidResponse);
-                }
-                Some(secs)
-            }
-            None => None,
-        };
-        if token.provenance == MintTokenProvenance::Browser {
-            if token.expires_at.is_none() || token.identity.is_none() {
-                return Err(MintTokenError::InvalidResponse);
-            }
-        } else if !MintToken::valid_imported_token(&token.access_token) {
-            return Err(MintTokenError::InvalidToken);
-        }
-        let stored = StoredMintToken {
-            version: 2,
-            access_token: token.access_token.clone(),
-            expires_at: expires_secs,
-            identity: token.identity.clone(),
-            provenance: Some(token.provenance),
-        };
-        // Convert through serde_json::Value so keys are sorted alphabetically, matching Swift.
-        let val = serde_json::to_value(&stored).map_err(|_| MintTokenError::InvalidResponse)?;
-        serde_json::to_vec(&val).map_err(|_| MintTokenError::InvalidResponse)
-    }
-
-    pub fn decode(data: &[u8]) -> Result<MintToken, MintTokenError> {
-        if data.len() > 8192 {
-            return Err(MintTokenError::InvalidResponse);
-        }
-        let stripped = data.strip_suffix(b"\n").unwrap_or(data);
-        let saved: StoredMintToken = match serde_json::from_slice(stripped) {
-            Ok(parsed) => parsed,
-            Err(_) => {
-                let text =
-                    std::str::from_utf8(data).map_err(|_| MintTokenError::InvalidResponse)?;
-                let hex = text.trim();
-                if hex.is_empty()
-                    || !hex.len().is_multiple_of(2)
-                    || !hex.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    return Err(MintTokenError::InvalidResponse);
-                }
-                let decoded: Vec<u8> = hex
-                    .as_bytes()
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|p| (hex_nibble(p[0]) << 4) | hex_nibble(p[1]))
-                    .collect();
-                serde_json::from_slice(&decoded).map_err(|_| MintTokenError::InvalidResponse)?
-            }
-        };
-        if (saved.version != 1 && saved.version != 2) || !valid_token(&saved.access_token) {
-            return Err(MintTokenError::InvalidResponse);
-        }
-        let provenance = if saved.version == 1 {
-            if !matches!(saved.provenance, None | Some(MintTokenProvenance::Browser)) {
-                return Err(MintTokenError::InvalidResponse);
-            }
-            MintTokenProvenance::Browser
-        } else {
-            saved.provenance.ok_or(MintTokenError::InvalidResponse)?
-        };
-        let expires_at = match saved.expires_at {
-            Some(secs) => {
-                if !secs.is_finite() || secs <= 0.0 {
-                    return Err(MintTokenError::InvalidResponse);
-                }
-                let whole = secs.floor() as i64;
-                let nanos = ((secs - whole as f64) * 1e9).round() as u32;
-                let dt = if nanos >= 1_000_000_000 {
-                    DateTime::from_timestamp(whole + 1, nanos - 1_000_000_000)
-                } else {
-                    DateTime::from_timestamp(whole, nanos)
-                };
-                Some(dt.ok_or(MintTokenError::InvalidResponse)?)
-            }
-            None => None,
-        };
-        let identity = match saved.identity {
-            Some(id) => Some(
-                MintAccountIdentity::new(&id.account_uuid, &id.organization_uuid)
-                    .map_err(|_| MintTokenError::InvalidResponse)?,
-            ),
-            None => None,
-        };
-        if provenance == MintTokenProvenance::Browser {
-            if expires_at.is_none() || identity.is_none() {
-                return Err(MintTokenError::InvalidResponse);
-            }
-        } else if !MintToken::valid_imported_token(&saved.access_token) {
-            return Err(MintTokenError::InvalidResponse);
-        }
-        Ok(MintToken {
-            access_token: saved.access_token,
-            expires_at,
-            provenance,
-            identity,
-        })
-    }
-}
-
-fn verify_local_binding(
-    token: &MintToken,
-    profile: &Profile,
-    home: &Path,
-) -> Result<(), MintTokenError> {
-    if token.provenance == MintTokenProvenance::Browser {
-        let current = MintAccountIdentity::cached(profile, home)?;
-        if token.identity.as_ref() != Some(&current) {
-            return Err(MintTokenError::AccountChanged);
-        }
-    } else if let Some(local_binding) = &token.identity
-        && let Ok(current) = MintAccountIdentity::cached(profile, home)
-        && current != *local_binding
-    {
-        return Err(MintTokenError::AccountChanged);
-    }
-    Ok(())
-}
-
-fn same_expiry(first: Option<DateTime<Utc>>, second: Option<DateTime<Utc>>) -> bool {
-    match (first, second) {
-        (None, None) => true,
-        (Some(a), Some(b)) => (a - b).num_milliseconds().abs() < 1,
-        _ => false,
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Profile Keychain Items (`Sources/UsageCore/ProfileKeychainItems.swift`)
 // ---------------------------------------------------------------------------
 
@@ -1701,9 +732,9 @@ fn same_expiry(first: Option<DateTime<Utc>>, second: Option<DateTime<Utc>>) -> b
 pub enum ProfileKeychainItemKind {
     Login,
     ConsoleKey,
-    InferenceToken,
     ApiKey,
     EndpointKey,
+    LegacyToken,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1719,9 +750,9 @@ impl ProfileKeychainItem {
                 "Claude Code login, shared with anything else that uses this config folder"
             }
             ProfileKeychainItemKind::ConsoleKey => "Console API key from Claude Code's sign-in",
-            ProfileKeychainItemKind::InferenceToken => "Claudock inference token",
             ProfileKeychainItemKind::ApiKey => "Claudock Console API key",
             ProfileKeychainItemKind::EndpointKey => "Claudock third-party endpoint key",
+            ProfileKeychainItemKind::LegacyToken => "Legacy Claudock OAuth token",
         }
     }
 
@@ -1758,10 +789,6 @@ impl ProfileKeychainItems {
                 service: ConsoleLogin::keychain_service(profile),
             },
             ProfileKeychainItem {
-                kind: ProfileKeychainItemKind::InferenceToken,
-                service: MintTokenStore::service_name(profile),
-            },
-            ProfileKeychainItem {
                 kind: ProfileKeychainItemKind::ApiKey,
                 service: APIKeyStore::service_name(profile),
             },
@@ -1773,17 +800,39 @@ impl ProfileKeychainItems {
     }
 
     /// Attribute-only existence checks: never reads any secret.
+    /// Also detects an already-existing legacy `Claudock-inference-<64hex>` item if present so
+    /// removing an older profile still prints its cleanup command, while omitting it when absent.
     pub fn lookup(profile: &Profile, home: impl AsRef<Path>) -> ProfileKeychainLookup {
-        let all = Self::items(profile);
         let backend = resolve_secret_backend(home.as_ref()).ok();
+        Self::lookup_with_backend(profile, backend.as_ref())
+    }
+
+    fn lookup_with_backend(
+        profile: &Profile,
+        backend: Option<&SecretBackend>,
+    ) -> ProfileKeychainLookup {
+        let all = Self::items(profile);
+        if all.is_empty() {
+            return ProfileKeychainLookup {
+                existing: Vec::new(),
+                unchecked: Vec::new(),
+            };
+        }
         let mut existing = Vec::new();
         let mut unchecked = Vec::new();
         for item in all {
-            match backend.as_ref().map(|b| b.exists(&item.service)) {
+            match backend.map(|b| b.exists(&item.service)) {
                 Some(Ok(true)) => existing.push(item),
                 Some(Ok(false)) => {}
                 _ => unchecked.push(item),
             }
+        }
+        let legacy_service = ProfileStore::namespaced_service("Claudock-inference-", profile);
+        if matches!(backend.map(|b| b.exists(&legacy_service)), Some(Ok(true))) {
+            existing.push(ProfileKeychainItem {
+                kind: ProfileKeychainItemKind::LegacyToken,
+                service: legacy_service,
+            });
         }
         ProfileKeychainLookup {
             existing,
@@ -2365,15 +1414,6 @@ pub(crate) fn read_bounded_regular(path: &Path, limit: u64) -> Option<Vec<u8>> {
     Some(data)
 }
 
-fn hex_nibble(b: u8) -> u8 {
-    match b {
-        b'0'..=b'9' => b - b'0',
-        b'a'..=b'f' => b - b'a' + 10,
-        b'A'..=b'F' => b - b'A' + 10,
-        _ => 0,
-    }
-}
-
 /// Matches Unicode General Category `Cc` (control) and `Cf` (format, including bidi overrides),
 /// matching Foundation's `CharacterSet.controlCharacters`.
 pub fn is_control_or_format(ch: char) -> bool {
@@ -2524,71 +1564,14 @@ mod tests {
     }
 
     #[test]
-    fn mint_token_v1_v2_hex_and_status() {
-        let acct = Uuid::new_v4().to_string().to_lowercase();
-        let org = Uuid::new_v4().to_string().to_lowercase();
-        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
-
-        // v1 browser record (no provenance field).
-        let v1 = serde_json::json!({
-            "version": 1,
-            "accessToken": "sk-ant-oat01-browser-tok",
-            "expiresAt": 1_900_000_000.0,
-            "identity": {
-                "accountUUID": acct,
-                "organizationUUID": org
-            }
-        });
-        let v1_bytes = serde_json::to_vec(&v1).unwrap();
-        let decoded_v1 = MintTokenStore::decode(&v1_bytes).unwrap();
-        assert!(decoded_v1.identity_verified());
-        assert_eq!(decoded_v1.provenance, MintTokenProvenance::Browser);
-        let v1_status = MintTokenStore::classify_status(&decoded_v1, now);
-        assert!(matches!(v1_status, MintTokenStatus::Active { .. }));
-        assert!(v1_status.is_usable());
-        assert!(!MintTokenStatus::NotConfigured.is_usable());
-
-        // Hex-encoded v1 record.
-        let hex = format!("{}\n", hex_lower(&v1_bytes));
-        let decoded_hex = MintTokenStore::decode(hex.as_bytes()).unwrap();
-        assert_eq!(decoded_hex.access_token(), "sk-ant-oat01-browser-tok");
-
-        // v2 pasted record round-trip.
-        let pasted = MintToken::parse_imported(
-            "export CLAUDE_CODE_OAUTH_TOKEN='sk-ant-oat01-pasted_ABC.123'",
-            Some(now + chrono::Duration::hours(2)),
-            None,
-        )
-        .unwrap();
-        assert!(!pasted.identity_verified());
-        let encoded = MintTokenStore::encode(&pasted).unwrap();
-        let decoded_v2 = MintTokenStore::decode(&encoded).unwrap();
-        assert_eq!(decoded_v2.provenance, MintTokenProvenance::Pasted);
-        assert_eq!(decoded_v2.access_token(), "sk-ant-oat01-pasted_ABC.123");
-        let v2_status = MintTokenStore::classify_status(&decoded_v2, now);
-        assert!(matches!(
-            v2_status,
-            MintTokenStatus::Imported {
-                expires_at: Some(_)
-            }
-        ));
-        assert!(v2_status.is_usable());
-        let v2_expired =
-            MintTokenStore::classify_status(&decoded_v2, now + chrono::Duration::hours(3));
-        assert!(matches!(v2_expired, MintTokenStatus::Expired { .. }));
-        assert!(!v2_expired.is_usable());
-    }
-
-    #[test]
-    fn keychain_items_list_and_shell_quote_delete_command() {
+    fn keychain_items_list_lookup_and_shell_quote_delete_command() {
         let p = Profile::new("claude-work", "/Users/test/work");
         let items = ProfileKeychainItems::items(&p);
-        assert_eq!(items.len(), 5);
+        assert_eq!(items.len(), 4);
         assert_eq!(items[0].kind, ProfileKeychainItemKind::Login);
         assert_eq!(items[1].kind, ProfileKeychainItemKind::ConsoleKey);
-        assert_eq!(items[2].kind, ProfileKeychainItemKind::InferenceToken);
-        assert_eq!(items[3].kind, ProfileKeychainItemKind::ApiKey);
-        assert_eq!(items[4].kind, ProfileKeychainItemKind::EndpointKey);
+        assert_eq!(items[2].kind, ProfileKeychainItemKind::ApiKey);
+        assert_eq!(items[3].kind, ProfileKeychainItemKind::EndpointKey);
         assert_eq!(
             ProfileKeychainItems::delete_command("Claude Code-credentials"),
             "security delete-generic-password -s 'Claude Code-credentials'"
@@ -2597,172 +1580,31 @@ mod tests {
             ProfileKeychainItems::delete_command("weird'svc"),
             "security delete-generic-password -s 'weird'\\''svc'"
         );
-    }
 
-    #[test]
-    fn mint_token_flow_pkce_url_validation_and_finish() {
+        // Lookup omits missing legacy item and surfaces an existing legacy item only in `existing`.
         let dir = tempfile::tempdir().unwrap();
-        let cfg = dir.path().join("alpha");
-        fs::create_dir_all(&cfg).unwrap();
-        let acct = Uuid::new_v4().to_string().to_lowercase();
-        let org = Uuid::new_v4().to_string().to_lowercase();
-        fs::write(
-            cfg.join(".claude.json"),
-            serde_json::json!({
-                "oauthAccount": {
-                    "accountUuid": acct,
-                    "organizationUuid": org,
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let store_path = dir.path().join("credentials.json");
+        let backend = SecretBackend::File(store_path.clone());
 
-        let profile = Profile::new("claude-alpha", cfg.to_string_lossy().into_owned());
-        let flow = MintTokenFlow::start(profile.clone(), dir.path()).unwrap();
-        let url = reqwest::Url::parse(&flow.authorization_url()).unwrap();
-        assert_eq!(url.scheme(), "https");
-        assert_eq!(url.host_str(), Some("claude.com"));
-        assert_eq!(url.path(), "/cai/oauth/authorize");
-        let params: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
-        assert_eq!(params.get("code").map(String::as_str), Some("true"));
-        assert_eq!(
-            params.get("client_id").map(String::as_str),
-            Some(MintTokenFlow::CLIENT_ID)
-        );
-        assert_eq!(
-            params.get("scope").map(String::as_str),
-            Some("user:inference")
-        );
-        assert_eq!(
-            params.get("code_challenge_method").map(String::as_str),
-            Some("S256")
-        );
-        assert_eq!(params.get("state").map(String::as_str), Some(flow.state()));
-        // Verify PKCE S256 challenge matches verifier.
-        use sha2::{Digest, Sha256};
-        let expected_challenge = base64url_encode(&Sha256::digest(flow.verifier().as_bytes()));
-        assert_eq!(
-            params.get("code_challenge").map(String::as_str),
-            Some(expected_challenge.as_str())
-        );
+        let clean = ProfileKeychainItems::lookup_with_backend(&p, Some(&backend));
+        assert!(clean.existing.is_empty());
+        assert!(clean.unchecked.is_empty());
 
-        // Invalid code / state mismatch rejections.
+        let legacy_svc = ProfileStore::namespaced_service("Claudock-inference-", &p);
+        backend.write(&legacy_svc, b"{}").unwrap();
+        let with_legacy = ProfileKeychainItems::lookup_with_backend(&p, Some(&backend));
+        assert_eq!(with_legacy.existing.len(), 1);
         assert_eq!(
-            flow.build_exchange_payload("missing-state"),
-            Err(MintTokenError::InvalidCode)
+            with_legacy.existing[0].kind,
+            ProfileKeychainItemKind::LegacyToken
         );
-        assert_eq!(
-            flow.build_exchange_payload(&format!("#{}", flow.state())),
-            Err(MintTokenError::InvalidCode)
-        );
-        assert_eq!(
-            flow.build_exchange_payload("abc#wrong-state"),
-            Err(MintTokenError::StateMismatch)
-        );
+        assert_eq!(with_legacy.existing[0].service, legacy_svc);
+        assert!(with_legacy.unchecked.is_empty());
 
-        // Successful exchange & identity verification.
-        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
-        let response_body = serde_json::json!({
-            "access_token": "sk-ant-oat01-minted-browser-token",
-            "expires_in": 31_536_000,
-            "scope": "user:inference",
-            "token_type": "Bearer",
-            "account": { "uuid": acct },
-            "organization": { "uuid": org },
-        });
-        let mut saved_token: Option<MintToken> = None;
-        let pasted = format!("  auth-code-123#{} \n", flow.state());
-        let token = flow
-            .finish_with(
-                &pasted,
-                |p| MintAccountIdentity::cached(p, dir.path()),
-                |payload| {
-                    assert_eq!(payload["grant_type"], "authorization_code");
-                    assert_eq!(payload["code"], "auth-code-123");
-                    assert_eq!(payload["code_verifier"], flow.verifier());
-                    assert_eq!(payload["state"], flow.state());
-                    assert_eq!(payload["expires_in"], 31_536_000);
-                    Ok((serde_json::to_vec(&response_body).unwrap(), 200))
-                },
-                |tok, _| {
-                    saved_token = Some(tok.clone());
-                    Ok(())
-                },
-                now,
-            )
-            .unwrap();
-        assert_eq!(token.access_token(), "sk-ant-oat01-minted-browser-token");
-        assert!(token.identity_verified());
-        assert_eq!(
-            token.expires_at,
-            Some(now + chrono::Duration::seconds(31_536_000))
-        );
-        assert_eq!(saved_token.as_ref(), Some(&token));
-
-        // Wrong account UUID -> AccountMismatch.
-        let wrong_body = serde_json::json!({
-            "access_token": "sk-ant-oat01-minted-browser-token",
-            "expires_in": 31_536_000,
-            "scope": "user:inference",
-            "token_type": "Bearer",
-            "account": { "uuid": Uuid::new_v4().to_string() },
-            "organization": { "uuid": org },
-        });
-        let mismatch = flow.finish_with(
-            &pasted,
-            |p| MintAccountIdentity::cached(p, dir.path()),
-            |_| Ok((serde_json::to_vec(&wrong_body).unwrap(), 200)),
-            |_, _| panic!("must not save mismatched account"),
-            now,
-        );
-        assert_eq!(mismatch, Err(MintTokenError::AccountMismatch));
-
-        // Broad scope -> InvalidResponse.
-        let broad_scope = serde_json::json!({
-            "access_token": "sk-ant-oat01-minted-browser-token",
-            "expires_in": 31_536_000,
-            "scope": "user:inference user:profile",
-            "account": { "uuid": acct },
-            "organization": { "uuid": org },
-        });
-        assert_eq!(
-            MintToken::parse_response(
-                &serde_json::to_vec(&broad_scope).unwrap(),
-                now,
-                &MintAccountIdentity::new(&acct, &org).unwrap()
-            ),
-            Err(MintTokenError::InvalidResponse)
-        );
-
-        // Non-200 -> ExchangeFailed.
-        let failed = flow.finish_with(
-            &pasted,
-            |p| MintAccountIdentity::cached(p, dir.path()),
-            |_| Ok((b"{\"error\":\"invalid_grant\"}".to_vec(), 400)),
-            |_, _| panic!("must not save on HTTP error"),
-            now,
-        );
-        assert_eq!(failed, Err(MintTokenError::ExchangeFailed));
-
-        // Identity changes mid-exchange -> AccountChanged.
-        let mut calls = 0;
-        let other_id = MintAccountIdentity::new(&Uuid::new_v4().to_string(), &org).unwrap();
-        let expected_id = MintAccountIdentity::new(&acct, &org).unwrap();
-        let changed = flow.finish_with(
-            &pasted,
-            |_| {
-                calls += 1;
-                if calls == 1 {
-                    Ok(expected_id.clone())
-                } else {
-                    Ok(other_id.clone())
-                }
-            },
-            |_| Ok((serde_json::to_vec(&response_body).unwrap(), 200)),
-            |_, _| panic!("must not save after account change"),
-            now,
-        );
-        assert_eq!(changed, Err(MintTokenError::AccountChanged));
+        // Unavailable backend reports only the 4 active items as unchecked, never the legacy item.
+        let unavail = ProfileKeychainItems::lookup_with_backend(&p, None);
+        assert!(unavail.existing.is_empty());
+        assert_eq!(unavail.unchecked.len(), 4);
     }
 }

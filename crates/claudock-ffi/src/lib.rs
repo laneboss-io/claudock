@@ -2,14 +2,13 @@ use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, SecondsFormat, U
 use claudock_core::profile::service_name;
 use claudock_core::{
     APICreditAmount, APICreditError, APICreditStatus, APICreditStore, APIKeyError, APIKeyStore,
-    AccountAvailability, CalendarTimeZone, ClaudeExecutable, ConsoleAPIKey, ConsoleLogin,
-    ConsoleLoginError, CredentialStore, EndpointAPIKey, EndpointConfiguration, EndpointError,
-    EndpointKeyError, EndpointKeyStore, InferenceTokenPolicy, InferenceTokenPolicyError,
-    LaunchCommand, ManagementError, MintTokenError, MintTokenFlow, MintTokenStatus, MintTokenStore,
-    MonitorError, Profile, ProfileAuthKind, ProfileKeychainItems, ProfileManager, ProfileStore,
-    SessionAnalytics, SessionAnalyticsCache, SharedProfileWorkspace, SharedWorkspaceSyncOptions,
-    ShellIntegration, ShellIntegrationError, UsageCache, UsageCacheContents, UsageClient,
-    UsageFetcher, UsageReading, UsageResult, VertexConfiguration,
+    CalendarTimeZone, ClaudeExecutable, ConsoleAPIKey, ConsoleLogin, ConsoleLoginError,
+    CredentialStore, EndpointAPIKey, EndpointConfiguration, EndpointError, EndpointKeyError,
+    EndpointKeyStore, LaunchCommand, ManagementError, MonitorError, Profile, ProfileAuthKind,
+    ProfileKeychainItems, ProfileManager, ProfileStore, SessionAnalytics, SessionAnalyticsCache,
+    SharedProfileWorkspace, SharedWorkspaceSyncOptions, ShellIntegration, ShellIntegrationError,
+    UsageCache, UsageCacheContents, UsageClient, UsageFetcher, UsageReading, UsageResult,
+    VertexConfiguration,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,15 +25,10 @@ pub const ABI_VERSION: u32 = 1;
 
 static ANALYTICS_CACHES: OnceLock<Mutex<HashMap<String, Arc<SessionAnalyticsCache>>>> =
     OnceLock::new();
-static MINT_FLOWS: OnceLock<Mutex<Vec<(String, MintTokenFlow)>>> = OnceLock::new();
 static USAGE_FETCHERS: OnceLock<Mutex<HashMap<String, Arc<Mutex<UsageFetcher>>>>> = OnceLock::new();
 
 fn analytics_caches() -> &'static Mutex<HashMap<String, Arc<SessionAnalyticsCache>>> {
     ANALYTICS_CACHES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn mint_flows() -> &'static Mutex<Vec<(String, MintTokenFlow)>> {
-    MINT_FLOWS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 fn usage_fetchers() -> &'static Mutex<HashMap<String, Arc<Mutex<UsageFetcher>>>> {
@@ -106,19 +100,11 @@ fn console_login_err(err: ConsoleLoginError) -> (String, String) {
     (err.code().to_owned(), err.to_string())
 }
 
-fn mint_token_err(err: MintTokenError) -> (String, String) {
-    (err.code().to_owned(), err.to_string())
-}
-
 fn credit_err(err: APICreditError) -> (String, String) {
     (err.code().to_owned(), err.to_string())
 }
 
 fn shell_err(err: ShellIntegrationError) -> (String, String) {
-    (err.code().to_owned(), err.to_string())
-}
-
-fn policy_err(err: InferenceTokenPolicyError) -> (String, String) {
     (err.code().to_owned(), err.to_string())
 }
 
@@ -176,31 +162,6 @@ fn credit_status_json(st: &APICreditStatus) -> Value {
         "usageWindow": st.usage_window(),
         "asOf": st.as_of.to_rfc3339_opts(SecondsFormat::Millis, true),
     })
-}
-
-fn mint_status_json(status: &MintTokenStatus) -> Value {
-    match status {
-        MintTokenStatus::NotConfigured => json!({
-            "status": "none",
-            "expiresAt": Value::Null,
-            "identityVerified": false,
-        }),
-        MintTokenStatus::Active { expires_at } => json!({
-            "status": "active",
-            "expiresAt": expires_at.to_rfc3339_opts(SecondsFormat::Secs, true),
-            "identityVerified": true,
-        }),
-        MintTokenStatus::Expired { expires_at } => json!({
-            "status": "expired",
-            "expiresAt": expires_at.to_rfc3339_opts(SecondsFormat::Secs, true),
-            "identityVerified": false,
-        }),
-        MintTokenStatus::Imported { expires_at } => json!({
-            "status": "pasted-unverified",
-            "expiresAt": expires_at.map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true)),
-            "identityVerified": false,
-        }),
-    }
 }
 
 #[unsafe(no_mangle)]
@@ -507,21 +468,11 @@ pub unsafe extern "C" fn claudock_read_account_json(request_json: *const c_char)
         } else {
             None
         };
-        let has_inference_token = match &usage {
-            UsageResult::Failed(err) | UsageResult::Cached(_, err)
-                if profile.auth_kind == ProfileAuthKind::Subscription
-                    && AccountAvailability::needs_sign_in(err) =>
-            {
-                MintTokenStore::has_usable_token(profile, &req.home, Utc::now())
-            }
-            _ => false,
-        };
         let email = ProfileStore::email(profile, &req.home);
         Ok(json!({
             "email": email,
             "plan": plan,
             "usage": usage_result_json(usage),
-            "hasInferenceToken": has_inference_token,
         }))
     })
 }
@@ -1123,145 +1074,6 @@ pub unsafe extern "C" fn claudock_console_login_status_json(
     })
 }
 
-#[derive(Debug, Deserialize)]
-struct MintTokenStatusRequest {
-    home: String,
-    profile: Profile,
-    #[serde(default, rename = "nowUnixMs")]
-    now_unix_ms: Option<i64>,
-}
-
-/// # Safety
-/// `request_json` must be a valid NUL-terminated UTF-8 C string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn claudock_mint_token_status_json(
-    request_json: *const c_char,
-) -> *mut c_char {
-    run_envelope(|| {
-        let req: MintTokenStatusRequest =
-            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
-        let now = req
-            .now_unix_ms
-            .and_then(DateTime::from_timestamp_millis)
-            .unwrap_or_else(Utc::now);
-        let status =
-            MintTokenStore::status(&req.profile, &req.home, now).map_err(mint_token_err)?;
-        Ok(mint_status_json(&status))
-    })
-}
-
-#[derive(Debug, Deserialize)]
-struct MintTokenImportRequest {
-    home: String,
-    profile: Profile,
-    token: String,
-    #[serde(default, rename = "expiresAt")]
-    expires_at: Option<String>,
-}
-
-/// # Safety
-/// `request_json` must be a valid NUL-terminated UTF-8 C string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn claudock_mint_token_import_json(
-    request_json: *const c_char,
-) -> *mut c_char {
-    run_envelope(|| {
-        let req: MintTokenImportRequest =
-            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
-        let expiry = match req.expires_at.as_deref() {
-            Some(raw) => {
-                let dt = DateTime::parse_from_rfc3339(raw)
-                    .map(|v| v.with_timezone(&Utc))
-                    .map_err(|_| mint_token_err(MintTokenError::InvalidExpiry))?;
-                Some(dt)
-            }
-            None => None,
-        };
-        let saved = MintTokenStore::import_token(&req.token, &req.profile, expiry, &req.home)
-            .map_err(mint_token_err)?;
-        let st = MintTokenStore::classify_status(&saved, Utc::now());
-        Ok(mint_status_json(&st))
-    })
-}
-
-/// # Safety
-/// `request_json` must be a valid NUL-terminated UTF-8 C string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn claudock_mint_token_delete_json(
-    request_json: *const c_char,
-) -> *mut c_char {
-    run_envelope(|| {
-        let req: ProfileRequest =
-            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
-        let deleted = MintTokenStore::delete(&req.profile, &req.home).map_err(mint_token_err)?;
-        Ok(json!({
-            "deleted": deleted,
-            "service": MintTokenStore::service_name(&req.profile),
-        }))
-    })
-}
-
-/// # Safety
-/// `request_json` must be a valid NUL-terminated UTF-8 C string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn claudock_mint_token_flow_start_json(
-    request_json: *const c_char,
-) -> *mut c_char {
-    run_envelope(|| {
-        let req: ProfileRequest =
-            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
-        let flow = MintTokenFlow::start(req.profile, &req.home).map_err(mint_token_err)?;
-        let auth_url = flow.authorization_url();
-        let flow_id = Uuid::new_v4().to_string();
-        let mut table = mint_flows().lock().unwrap_or_else(|e| e.into_inner());
-        if table.len() >= 32 {
-            table.remove(0);
-        }
-        table.push((flow_id.clone(), flow));
-        Ok(json!({
-            "flowId": flow_id,
-            "authorizationURL": auth_url,
-        }))
-    })
-}
-
-#[derive(Debug, Deserialize)]
-struct MintTokenFlowFinishRequest {
-    home: String,
-    #[serde(rename = "flowId")]
-    flow_id: String,
-    #[serde(rename = "pastedCode")]
-    pasted_code: String,
-}
-
-/// # Safety
-/// `request_json` must be a valid NUL-terminated UTF-8 C string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn claudock_mint_token_flow_finish_json(
-    request_json: *const c_char,
-) -> *mut c_char {
-    run_envelope(|| {
-        let req: MintTokenFlowFinishRequest =
-            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
-        let flow = {
-            let mut table = mint_flows().lock().unwrap_or_else(|e| e.into_inner());
-            let pos = table
-                .iter()
-                .position(|(id, _)| id == &req.flow_id)
-                .ok_or_else(|| mint_token_err(MintTokenError::InvalidCode))?;
-            table.remove(pos).1
-        };
-        let token = flow
-            .finish(&req.pasted_code, &req.home)
-            .map_err(mint_token_err)?;
-        Ok(json!({
-            "expiresAt": token.expires_at.map(|dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true)),
-            "provenance": token.provenance,
-            "identityVerified": token.identity_verified(),
-        }))
-    })
-}
-
 /// # Safety
 /// `request_json` must be a valid NUL-terminated UTF-8 C string.
 #[unsafe(no_mangle)]
@@ -1398,41 +1210,6 @@ pub unsafe extern "C" fn claudock_shell_upgrade_if_enabled_json(
 }
 
 // ---------------------------------------------------------------------------
-// Inference Token Policy FFI Exports
-// ---------------------------------------------------------------------------
-
-/// # Safety
-/// `home` must be a valid NUL-terminated UTF-8 C string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn claudock_require_token_status_json(home: *const c_char) -> *mut c_char {
-    run_envelope(|| {
-        let home = read_c_str(home)?;
-        let required = InferenceTokenPolicy::is_required(&home).map_err(policy_err)?;
-        Ok(json!(required))
-    })
-}
-
-#[derive(Debug, Deserialize)]
-struct RequireTokenSetRequest {
-    home: String,
-    required: bool,
-}
-
-/// # Safety
-/// `request_json` must be a valid NUL-terminated UTF-8 C string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn claudock_require_token_set_json(
-    request_json: *const c_char,
-) -> *mut c_char {
-    run_envelope(|| {
-        let req: RequireTokenSetRequest =
-            serde_json::from_str(&read_c_str(request_json)?).map_err(json_err)?;
-        InferenceTokenPolicy::set_required(req.required, &req.home).map_err(policy_err)?;
-        Ok(json!(true))
-    })
-}
-
-// ---------------------------------------------------------------------------
 // Launch & Executable Resolution FFI Exports
 // ---------------------------------------------------------------------------
 
@@ -1540,7 +1317,7 @@ mod tests {
     }
 
     #[test]
-    fn ffi_profile_credit_policy_and_shell_roundtrip() {
+    fn ffi_profile_credit_and_shell_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().to_str().unwrap();
 
@@ -1572,14 +1349,6 @@ mod tests {
         assert_eq!(got["ok"]["status"]["leftText"], "$187.42");
 
         let home_c = CString::new(home).unwrap();
-        let pol0 = unsafe { take_json(claudock_require_token_status_json(home_c.as_ptr())) };
-        assert_eq!(pol0["ok"], false);
-        let pol_set = CString::new(json!({"home": home, "required": true}).to_string()).unwrap();
-        let pol1 = unsafe { take_json(claudock_require_token_set_json(pol_set.as_ptr())) };
-        assert_eq!(pol1["ok"], true);
-        let pol2 = unsafe { take_json(claudock_require_token_status_json(home_c.as_ptr())) };
-        assert_eq!(pol2["ok"], true);
-
         let sh0 = unsafe { take_json(claudock_shell_status_json(home_c.as_ptr())) };
         assert_eq!(sh0["ok"], false);
 
@@ -1621,7 +1390,7 @@ mod tests {
     }
 
     #[test]
-    fn ffi_analytics_credential_details_read_account_and_mint_flow_start() {
+    fn ffi_analytics_credential_details_and_read_account() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().to_str().unwrap();
 
@@ -1630,15 +1399,11 @@ mod tests {
         let added = unsafe { take_json(claudock_profile_add_json(add_req.as_ptr())) };
         let profile = added["ok"].clone();
         let cfg_dir = PathBuf::from(profile["configDirectory"].as_str().unwrap());
-        let acct = Uuid::new_v4().to_string();
-        let org = Uuid::new_v4().to_string();
         std::fs::write(
             cfg_dir.join(".claude.json"),
             json!({
                 "oauthAccount": {
                     "emailAddress": "alpha@example.test",
-                    "accountUuid": acct,
-                    "organizationUuid": org,
                 }
             })
             .to_string(),
@@ -1653,29 +1418,6 @@ mod tests {
         let details = unsafe { take_json(claudock_credential_details_json(details_req.as_ptr())) };
         assert_eq!(details["ok"]["email"], "alpha@example.test");
         assert!(details["ok"].get("accessToken").is_none());
-
-        // MintTokenFlow start returns flowId and PKCE authorizationURL.
-        let flow_req = CString::new(json!({"home": home, "profile": profile}).to_string()).unwrap();
-        let flow_res = unsafe { take_json(claudock_mint_token_flow_start_json(flow_req.as_ptr())) };
-        assert!(flow_res["ok"]["flowId"].as_str().is_some());
-        let auth_url = flow_res["ok"]["authorizationURL"].as_str().unwrap();
-        assert!(auth_url.starts_with("https://claude.com/cai/oauth/authorize?"));
-        assert!(auth_url.contains("scope=user%3Ainference"));
-        assert!(auth_url.contains("code_challenge_method=S256"));
-
-        // Invalid pasted code fails cleanly without touching Keychain.
-        let finish_req = CString::new(
-            json!({
-                "home": home,
-                "flowId": flow_res["ok"]["flowId"],
-                "pastedCode": "invalid-without-hash",
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let finish_err =
-            unsafe { take_json(claudock_mint_token_flow_finish_json(finish_req.as_ptr())) };
-        assert_eq!(finish_err["err"]["code"], "invalid_code");
 
         // Analytics scan with incremental cache.
         let projects = cfg_dir.join("projects/-Users-tester-app");

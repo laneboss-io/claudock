@@ -26,9 +26,9 @@ final class MonitorStoreTests: XCTestCase {
         XCTAssertFalse(AccountKindFilter.subscription.includes(profile))
     }
 
-    func testInferenceTokenOnlySubscriptionIsUntrackedAndExcludedFromAttentionCount() async {
+    func testSignInFailureSubscriptionNeedsAttentionAndCountsTowardAttentionCount() async {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let profile = Profile(command: "claude-synth-token", configDirectory: "/tmp/synth-token", managed: true)
+        let profile = Profile(command: "claude-synth-auth", configDirectory: "/tmp/synth-auth", managed: true)
         let staleHighSnapshot = UsageSnapshot(
             windows: [
                 UsageWindow(id: "five_hour", title: "5-hour session", percent: 95, resetsAt: now.addingTimeInterval(3600)),
@@ -37,12 +37,10 @@ final class MonitorStoreTests: XCTestCase {
         )
 
         for err in [MonitorError.loginRequired, .noCredentials, .expired, .unauthorized, .refreshUncertain, .permissionDenied] {
-            let tokenOnly = AccountState(profile: profile, snapshot: staleHighSnapshot, error: err, hasInferenceToken: true)
-            XCTAssertTrue(tokenOnly.isInferenceTokenOnly)
-            XCTAssertEqual(tokenOnly.availability(at: now), .untracked)
+            let stale = AccountState(profile: profile, snapshot: staleHighSnapshot, error: err)
+            XCTAssertEqual(stale.availability(at: now), .attention)
 
-            let broken = AccountState(profile: profile, error: err, hasInferenceToken: false)
-            XCTAssertFalse(broken.isInferenceTokenOnly)
+            let broken = AccountState(profile: profile, error: err)
             XCTAssertEqual(broken.availability(at: now), .attention)
         }
 
@@ -50,41 +48,26 @@ final class MonitorStoreTests: XCTestCase {
             let store = MonitorStore(isDemo: true)
             store.now = now
             store.accounts = [
-                AccountState(profile: profile, snapshot: staleHighSnapshot, error: .loginRequired, hasInferenceToken: true),
+                AccountState(profile: profile, snapshot: staleHighSnapshot, error: .loginRequired),
                 AccountState(
                     profile: Profile(command: "claude-synth-nocred", configDirectory: "/tmp/synth-nocred", managed: true),
-                    error: .noCredentials,
-                    hasInferenceToken: true
+                    error: .noCredentials
                 ),
             ]
-            XCTAssertEqual(store.attentionCount, 0)
-            XCTAssertEqual(store.availabilityCounts[.untracked], 2)
-            XCTAssertNil(store.availabilityCounts[.attention])
+            XCTAssertEqual(store.attentionCount, 2)
+            XCTAssertEqual(store.availabilityCounts[.attention], 2)
 
-            // Adding a profile without a usable inference token increments attentionCount.
-            store.accounts.append(
-                AccountState(
-                    profile: Profile(command: "claude-synth-broken", configDirectory: "/tmp/synth-broken", managed: true),
-                    error: .loginRequired,
-                    hasInferenceToken: false
-                )
-            )
-            XCTAssertEqual(store.attentionCount, 1)
-            XCTAssertEqual(store.availabilityCounts[.attention], 1)
-
-            // Non-sign-in failure without snapshot still counts toward attention even if hasInferenceToken is true.
             store.accounts.append(
                 AccountState(
                     profile: Profile(command: "claude-synth-net", configDirectory: "/tmp/synth-net", managed: true),
-                    error: .network,
-                    hasInferenceToken: true
+                    error: .network
                 )
             )
-            XCTAssertEqual(store.attentionCount, 2)
+            XCTAssertEqual(store.attentionCount, 3)
         }
     }
 
-    func testLiveSubscriptionWithInferenceTokenClassifiesByHeadroom() async {
+    func testLiveSubscriptionClassifiesByHeadroom() async {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let profile = Profile(command: "claude-synth-live", configDirectory: "/tmp/synth-live", managed: true)
 
@@ -97,23 +80,20 @@ final class MonitorStoreTests: XCTestCase {
             )
         }
 
-        let avail = AccountState(profile: profile, snapshot: snapshot(percent: 40), error: nil, hasInferenceToken: true)
-        XCTAssertFalse(avail.isInferenceTokenOnly)
+        let avail = AccountState(profile: profile, snapshot: snapshot(percent: 40), error: nil)
         XCTAssertEqual(avail.availability(at: now), .available)
 
-        let near = AccountState(profile: profile, snapshot: snapshot(percent: 93), error: nil, hasInferenceToken: true)
-        XCTAssertFalse(near.isInferenceTokenOnly)
+        let near = AccountState(profile: profile, snapshot: snapshot(percent: 93), error: nil)
         XCTAssertEqual(near.availability(at: now), .nearLimit)
 
-        let full = AccountState(profile: profile, snapshot: snapshot(percent: 100), error: nil, hasInferenceToken: true)
-        XCTAssertFalse(full.isInferenceTokenOnly)
+        let full = AccountState(profile: profile, snapshot: snapshot(percent: 100), error: nil)
         XCTAssertEqual(full.availability(at: now), .full)
 
         await MainActor.run {
             let store = MonitorStore(isDemo: true)
             store.now = now
             store.accounts = [avail, near]
-            XCTAssertEqual(store.attentionCount, 1, "Live peak >= 90 still increments attentionCount")
+            XCTAssertEqual(store.attentionCount, 1, "Live peak >= 90 increments attentionCount")
         }
     }
 }

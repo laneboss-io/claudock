@@ -131,6 +131,12 @@ func accountDetails(_ profile: Profile, knownPlan: SubscriptionPlan?) -> (email:
     return (details.email, knownPlan ?? details.plan)
 }
 
+private enum AccountRefreshEvent: Sendable {
+    case loading(Int)
+    case details(Int, email: String?, plan: SubscriptionPlan?)
+    case reading(Int, started: ContinuousClock.Instant, reading: AccountReading)
+}
+
 @MainActor final class MonitorStore: ObservableObject {
     let isDemo: Bool
 
@@ -199,8 +205,8 @@ func accountDetails(_ profile: Profile, knownPlan: SubscriptionPlan?) -> (email:
     private let analyticsCache = SessionAnalyticsCache(url: SessionAnalyticsCache.defaultURL, writeInterval: 3 * 3600)
     private var analyticsProfiles: [Profile] = []
     private var refreshPending = false
-    /// Bumped when Set credit… saves, so a refresh that read the ledger before the save does not show the old credit.
-    private var creditSaves: [String: Int] = [:]
+    /// The time of each credit save, so a reading started before the save cannot overwrite it.
+    private var creditSaves: [String: ContinuousClock.Instant] = [:]
 
     var sortedAccounts: [AccountState] {
         switch accountSort {
@@ -343,45 +349,63 @@ func accountDetails(_ profile: Profile, knownPlan: SubscriptionPlan?) -> (email:
             if analyticsRequested { loadAnalytics(force: manual) }
             // An automatic refresh reuses readings younger than half its interval; a manual one asks again. The
             // fetcher spaces requests, also from `claudock usage`, so a large collection of accounts does not burst.
-            let fetcher = UsageFetcher(lockWait: 2)
             let maxAge = manual ? 0 : interval / 2
-            let orderedProfiles = profiles.filter { $0.authKind != .subscription } + profiles.filter { $0.authKind == .subscription }
-            for profile in orderedProfiles {
-                guard let index = accounts.firstIndex(where: { $0.id == profile.id }) else { continue }
-                if accounts[index].usage.isCoolingDown(at: Date()) {
-                    // Nothing is requested during a cooldown, but the row still names its account and plan.
-                    let plan = accounts[index].plan
-                    let details = await Task.detached(priority: .utility) { accountDetails(profile, knownPlan: plan) }.value
-                    accounts[index].email = details.email
-                    accounts[index].plan = details.plan
-                    continue
-                }
-                accounts[index].loading = true
-                let creditSave = creditSaves[profile.id]
-                let reading = await Task.detached(priority: .utility) { readAccount(profile, fetcher: fetcher, maxAge: maxAge) }.value
-                #if CLAUDOCK_REFRESH_TEST
-                blockMainForRefreshTest(profile)
-                #endif
-                var updated = accounts[index]
-                updated.loading = false
-                updated.email = reading.email
-                if let usage = reading.usage {
-                    updated.usage.apply(usage)
-                    updated.plan = updated.plan ?? reading.plan
-                } else {
-                    updated.plan = reading.plan ?? updated.plan
-                    updated.error = reading.error
-                    updated.retryAt = nil
-                }
-                if creditSaves[profile.id] == creditSave {
-                    updated.credit = reading.credit
-                    updated.creditError = reading.creditError
-                }
-                updated.organization = reading.organization
-                accounts[index] = updated
-                statusChanged?()
+            let inputs = accounts.enumerated().map { index, account in
+                (index: index, profile: account.profile, usage: account.usage)
             }
-            fetcher.finish()
+            let ordered = inputs.filter { $0.profile.authKind != .subscription } + inputs.filter { $0.profile.authKind == .subscription }
+            let (events, output) = AsyncStream<AccountRefreshEvent>.makeStream()
+            // The reader owns the lock and can finish even if the UI stops consuming events.
+            Task.detached(priority: .utility) {
+                let fetcher = UsageFetcher(lockWait: 2)
+                defer {
+                    fetcher.finish()
+                    output.finish()
+                }
+                for (index, profile, usage) in ordered {
+                    if usage.isCoolingDown(at: Date()) {
+                        // Nothing is requested during a cooldown, but the row still names its account and plan.
+                        let details = accountDetails(profile, knownPlan: usage.plan)
+                        output.yield(.details(index, email: details.email, plan: details.plan))
+                    } else {
+                        output.yield(.loading(index))
+                        let started = ContinuousClock.now
+                        let reading = readAccount(profile, fetcher: fetcher, maxAge: maxAge)
+                        output.yield(.reading(index, started: started, reading: reading))
+                    }
+                }
+            }
+            for await event in events {
+                switch event {
+                case .loading(let index):
+                    accounts[index].loading = true
+                case .details(let index, let email, let plan):
+                    accounts[index].email = email
+                    accounts[index].plan = plan
+                case .reading(let index, let started, let reading):
+                    #if CLAUDOCK_REFRESH_TEST
+                    blockMainForRefreshTest(accounts[index].profile)
+                    #endif
+                    var updated = accounts[index]
+                    updated.loading = false
+                    updated.email = reading.email
+                    if let usage = reading.usage {
+                        updated.usage.apply(usage)
+                        updated.plan = updated.plan ?? reading.plan
+                    } else {
+                        updated.plan = reading.plan ?? updated.plan
+                        updated.error = reading.error
+                        updated.retryAt = nil
+                    }
+                    if creditSaves[updated.id].map({ $0 < started }) ?? true {
+                        updated.credit = reading.credit
+                        updated.creditError = reading.creditError
+                    }
+                    updated.organization = reading.organization
+                    accounts[index] = updated
+                    statusChanged?()
+                }
+            }
             now = Date(); lastRefresh = now; nextRefresh = now.addingTimeInterval(interval)
             refreshing = false; statusChanged?()
             if refreshPending { refreshPending = false; refresh() }
@@ -399,7 +423,7 @@ func accountDetails(_ profile: Profile, knownPlan: SubscriptionPlan?) -> (email:
     /// Records a Console profile's remaining credit as of now and shows it right away.
     func setCredit(_ amount: Decimal, profile: Profile) async throws -> APICreditStatus {
         let credit = try await Task.detached(priority: .userInitiated) { try APICreditStore.setBalance(amount, profile: profile) }.value
-        creditSaves[profile.id, default: 0] += 1
+        creditSaves[profile.id] = .now
         if let index = accounts.firstIndex(where: { $0.profile == profile }) {
             accounts[index].credit = credit
             accounts[index].creditError = nil

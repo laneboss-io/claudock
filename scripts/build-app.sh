@@ -43,6 +43,9 @@ export CLANG_MODULE_CACHE_PATH="$STAGE/.mc"
 export CLAUDOCK_FFI_LIB_DIR="$FFI_LIB_DIR"
 BUILD_FLAGS=(--cache-path "$STAGE/.swiftpm-cache" --config-path "$STAGE/.swiftpm-config"
     --security-path "$STAGE/.swiftpm-security" -Xswiftc -module-cache-path -Xswiftc "$STAGE/.mc")
+if [ "${CLAUDOCK_BUILD_REFRESH_TEST:-0}" = "1" ]; then
+    BUILD_FLAGS+=(-Xswiftc -DCLAUDOCK_REFRESH_TEST)
+fi
 xcrun swift build --package-path "$ROOT/macos" -c release --product ClaudockApp --scratch-path "$STAGE/app-build" "${BUILD_FLAGS[@]}"
 APP_BINARY_DIR=$(xcrun swift build --package-path "$ROOT/macos" -c release --scratch-path "$STAGE/app-build" "${BUILD_FLAGS[@]}" --show-bin-path)
 

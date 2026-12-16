@@ -13,9 +13,9 @@ enum PerfProbe {
     static let snapshotDirectory = option("--perf-snapshots", environment: "CLAUDOCK_PERF_SNAPSHOTS")
     static let isEnabled = path != nil
 
-    @MainActor static func start() {
+    @MainActor static func start(store: MonitorStore, popover: NSPopover, showPopover: @escaping () -> Void) {
         if let path, PerfRecorder.shared == nil { PerfRecorder.shared = PerfRecorder(path: path) }
-        if let scenario { PerfScenario.run(scenario) }
+        if let scenario, store.isDemo { PerfScenario.run(scenario, store: store, popover: popover, showPopover: showPopover) }
         // CLAUDOCK_PERF_REAL_ANALYTICS=1: keep running the real, read-only local-log scan of the
         // registered profiles in the background, as a refresh does, while the demo UI is measured.
         if ProcessInfo.processInfo.environment["CLAUDOCK_PERF_REAL_ANALYTICS"] == "1" {
@@ -204,15 +204,99 @@ enum PerfProbe {
 /// step jump further instead of stretching the pass. Scenario `scroll`: the Accounts list
 /// top→bottom→top, then Manage profiles, each `CLAUDOCK_PERF_PASSES` times (default 3).
 @MainActor enum PerfScenario {
-    static func run(_ name: String) {
-        guard name == "scroll" else { PerfRecorder.shared?.note("unknown scenario \(name)"); return }
+    static func run(_ name: String, store: MonitorStore, popover: NSPopover, showPopover: @escaping () -> Void) {
+        guard name == "scroll" || name == "refresh" else { PerfRecorder.shared?.note("unknown scenario \(name)"); return }
         let passes = ProcessInfo.processInfo.environment["CLAUDOCK_PERF_PASSES"].flatMap(Int.init) ?? 3
         let speed = ProcessInfo.processInfo.environment["CLAUDOCK_PERF_SPEED"].flatMap(Double.init) ?? 2400
+        let seconds = ProcessInfo.processInfo.environment["CLAUDOCK_PERF_SECONDS"].flatMap(Double.init) ?? 60
         Task { @MainActor in
-            await scroll(passes: passes, speed: speed)
+            let completed: Bool
+            if name == "refresh" {
+                completed = await refresh(store: store, popover: popover, showPopover: showPopover, seconds: seconds, speed: speed)
+            } else {
+                await scroll(passes: passes, speed: speed)
+                completed = true
+            }
             PerfRecorder.shared?.finish()
-            exit(0)
+            exit(completed ? 0 : 1)
         }
+    }
+
+    private static func refresh(store: MonitorStore, popover: NSPopover, showPopover: () -> Void, seconds: Double, speed: Double) async -> Bool {
+        let recorder = PerfRecorder.shared
+        guard let dashboard = await wait(timeout: 8, { NSApp.windows.first { $0.isVisible && $0.title == "Claudock" } }) else {
+            recorder?.note("dashboard window did not appear"); return false
+        }
+        await sleep(0.5)
+        recorder?.mark("launch", "end")
+        let refreshes = Task { await cycleDemoAccounts(store) }
+        defer { refreshes.cancel() }
+        let start = CACurrentMediaTime()
+        var cycles = 0
+        recorder?.mark("refresh", "begin")
+        repeat {
+            dashboard.orderOut(nil)
+            showPopover()
+            guard let window = await wait(timeout: 3, { popover.isShown ? popover.contentViewController?.view.window : nil }),
+                  await scrollDuringRefresh(in: window, speed: speed) else {
+                recorder?.note("could not show or scroll the accounts popover"); return false
+            }
+            popover.performClose(nil)
+            guard await wait(timeout: 3, { popover.isShown ? nil : true }) != nil else {
+                recorder?.note("accounts popover did not close"); return false
+            }
+            store.openDashboard?()
+            guard dashboard.isVisible, await scrollDuringRefresh(in: dashboard, speed: speed) else {
+                recorder?.note("could not reopen or scroll the accounts dashboard"); return false
+            }
+            cycles += 1
+        } while CACurrentMediaTime() - start < seconds
+        refreshes.cancel()
+        let passes = await refreshes.value
+        recorder?.mark("refresh", "end")
+        guard passes > 0 else { recorder?.note("no demo refresh completed"); return false }
+        print("Refresh scenario completed \(passes) passes over \(store.demoProfileCount) demo subscriptions and \(cycles) popover/dashboard cycles in \(Int(CACurrentMediaTime() - start))s.")
+        return true
+    }
+
+    private static func cycleDemoAccounts(_ store: MonitorStore) async -> Int {
+        let indices = store.accounts.indices.filter { store.accounts[$0].profile.authKind == .subscription }
+        var pass = 0
+        while !Task.isCancelled {
+            store.refreshing = true
+            for (offset, index) in indices.enumerated() {
+                store.accounts[index].loading = true
+                await sleep(0.045 + Double((pass + offset) % 5) * 0.023)
+                if Task.isCancelled { return pass }
+                var account = store.accounts[index]
+                let state = (pass + offset) % 3
+                account.loading = false
+                account.email = state == 0 ? nil : "demo-\(offset + 1)@example.invalid"
+                account.snapshot = state == 0 ? nil : DemoData.usage(index: offset, now: Date())
+                account.error = state == 0 ? .loginRequired : state == 1 ? .network : nil
+                store.accounts[index] = account
+                store.statusChanged?()
+            }
+            store.now = Date()
+            store.lastRefresh = store.now
+            store.nextRefresh = store.now.addingTimeInterval(store.interval)
+            store.refreshing = false
+            pass += 1
+            await sleep(0.2)
+        }
+        return pass
+    }
+
+    private static func scrollDuringRefresh(in window: NSWindow, speed: Double) async -> Bool {
+        guard let list = await wait(timeout: 3, { mostScrollable(in: window) }) else { return false }
+        if let event = NSEvent.mouseEvent(with: .mouseMoved, location: NSPoint(x: window.frame.width / 2, y: window.frame.height / 2),
+                                         modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                         windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0) {
+            window.sendEvent(event)
+        }
+        await scroll(list, toBottom: true, speed: speed)
+        await scroll(list, toBottom: false, speed: speed)
+        return window.isVisible
     }
 
     private static func scroll(passes: Int, speed: Double) async {

@@ -2,6 +2,16 @@ import AppKit
 import ClaudockCore
 import CryptoKit
 
+#if CLAUDOCK_REFRESH_TEST
+if CommandLine.arguments.contains("--test-block-refresh-main") {
+    let environment = ProcessInfo.processInfo.environment
+    guard let home = environment["CFFIXED_USER_HOME"], home == environment["HOME"], home == NSHomeDirectory() else {
+        FileHandle.standardError.write(Data("Refresh test requires an isolated Foundation and CLI home.\n".utf8))
+        exit(2)
+    }
+}
+#endif
+
 if CommandLine.arguments.contains("--diagnose") || CommandLine.arguments.contains("--discover") || CommandLine.arguments.contains("--analytics") {
     let discoverOnly = CommandLine.arguments.contains("--discover")
     Task {

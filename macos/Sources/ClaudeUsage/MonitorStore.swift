@@ -359,6 +359,9 @@ func accountDetails(_ profile: Profile, knownPlan: SubscriptionPlan?) -> (email:
                 accounts[index].loading = true
                 let creditSave = creditSaves[profile.id]
                 let reading = await Task.detached(priority: .utility) { readAccount(profile, fetcher: fetcher, maxAge: maxAge) }.value
+                #if CLAUDOCK_REFRESH_TEST
+                blockMainForRefreshTest(profile)
+                #endif
                 var updated = accounts[index]
                 updated.loading = false
                 updated.email = reading.email
@@ -384,6 +387,15 @@ func accountDetails(_ profile: Profile, knownPlan: SubscriptionPlan?) -> (email:
             if refreshPending { refreshPending = false; refresh() }
         }
     }
+    #if CLAUDOCK_REFRESH_TEST
+    private func blockMainForRefreshTest(_ profile: Profile) {
+        guard profile.managed, profile.authKind == .subscription,
+              CommandLine.arguments.contains("--test-block-refresh-main") else { return }
+        FileHandle.standardError.write(Data("refresh-test: main thread blocked\n".utf8))
+        DispatchSemaphore(value: 0).wait()
+    }
+    #endif
+
     /// Records a Console profile's remaining credit as of now and shows it right away.
     func setCredit(_ amount: Decimal, profile: Profile) async throws -> APICreditStatus {
         let credit = try await Task.detached(priority: .userInitiated) { try APICreditStore.setBalance(amount, profile: profile) }.value

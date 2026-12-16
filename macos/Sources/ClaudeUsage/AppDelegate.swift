@@ -8,7 +8,7 @@ import SwiftUI
     private var dashboard: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        PerfProbe.start()
+        PerfProbe.start(store: store, popover: popover) { [weak self] in self?.showPopover(activate: true) }
         NSApp.setActivationPolicy(.accessory)
         ApplicationMenu.install()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)

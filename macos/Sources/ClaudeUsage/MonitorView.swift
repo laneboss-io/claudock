@@ -69,11 +69,7 @@ struct MonitorView: View {
         let _ = PerfProbe.count("monitor.body")
         VStack(spacing: 0) {
             header
-            Picker("View", selection: $tab) {
-                Text("Accounts").tag("Accounts")
-                Text("Overview").tag("Overview")
-                Text("Sessions").tag("Sessions")
-            }.pickerStyle(.segmented).labelsHidden().padding(.horizontal, 24).padding(.bottom, 16)
+            TabPicker(tab: $tab).padding(.horizontal, 24).padding(.bottom, 16)
             if tab == "Accounts" {
             if let error = store.profileError {
                 Label(error, systemImage: "exclamationmark.triangle")
@@ -403,6 +399,20 @@ private struct WindowLabels: Equatable {
     // account on each ten-second clock update. The tick uses the exact fraction on render.
     static func == (lhs: WindowLabels, rhs: WindowLabels) -> Bool {
         lhs.reset == rhs.reset && lhs.shortReset == rhs.shortReset && lhs.elapsedPercent == rhs.elapsedPercent
+    }
+}
+
+/// Its own view, so refreshes and clock ticks do not update the segmented control: on macOS 26
+/// each update leaves observers behind, and layout slows down as they pile up.
+private struct TabPicker: View {
+    @Binding var tab: String
+    var body: some View {
+        let _ = PerfProbe.count("monitor.tabs")
+        Picker("View", selection: $tab) {
+            Text("Accounts").tag("Accounts")
+            Text("Overview").tag("Overview")
+            Text("Sessions").tag("Sessions")
+        }.pickerStyle(.segmented).labelsHidden()
     }
 }
 

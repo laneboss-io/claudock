@@ -129,11 +129,11 @@ fn version_and_argument_validation() {
     let sb = CliSandbox::new();
     let v1 = sb.run(&["version"], &[]);
     assert_eq!(v1.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&v1.stdout), "Claudock 1.7.2\n");
+    assert_eq!(String::from_utf8_lossy(&v1.stdout), "Claudock 1.7.3\n");
 
     let v2 = sb.run(&["--version"], &[]);
     assert_eq!(v2.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&v2.stdout), "Claudock 1.7.2\n");
+    assert_eq!(String::from_utf8_lossy(&v2.stdout), "Claudock 1.7.3\n");
 
     for bad in [
         &["usage", "--max-age"][..],

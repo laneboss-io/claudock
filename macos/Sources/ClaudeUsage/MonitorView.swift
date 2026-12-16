@@ -184,7 +184,8 @@ struct MonitorView: View {
             } else {
                 let groups = store.groups(accounts)
                 ScrollView {
-                    LazyVStack(spacing: 0, pinnedViews: store.accountGrouping == .ungrouped ? PinnedScrollableViews() : .sectionHeaders) {
+                    // A lazy stack can get stuck placing rows whose heights change during refresh.
+                    VStack(spacing: 0) {
                         ForEach(groups) { group in
                             // A search shows its matches even in a collapsed section.
                             let collapsed = store.accountGrouping != .ungrouped && search.isEmpty && store.isCollapsed(group)
